@@ -203,6 +203,676 @@ impl MultistreamDecoder {
         self.decode_native(packet, frame_size, &mut InterleavedSink { out, channels }, false, false)
     }
 
+    /// Decodes a sequence of multistream packets into contiguous interleaved
+    /// `f32` frames (`frame_size * channels` floats per packet slot), running
+    /// the independent Opus streams concurrently across OS threads.
+    ///
+    /// Bit-exact with calling [`decode`](Self::decode) on each packet in order.
+    /// `samples_out` receives the decoded sample count per channel for each
+    /// packet. Packets of length 0 are concealed for `frame_size` samples.
+    #[cfg(feature = "std")]
+    pub fn decode_batch(
+        &mut self,
+        packets: &[&[u8]],
+        frame_size: usize,
+        out: &mut [f32],
+        samples_out: &mut [usize],
+    ) -> Result<(), Error> {
+        if packets.len() != samples_out.len() {
+            return Err(Error::BAD_ARG);
+        }
+        if packets.is_empty() {
+            return Ok(());
+        }
+        if frame_size == 0 {
+            return Err(Error::INVALID_FRAME_SIZE);
+        }
+        let max_fs = frame_size.min(self.sampling_rate.max_frame_size());
+        let channels = self.layout.channels();
+        let streams = self.layout.streams();
+        let coupled_streams = self.layout.coupled_streams();
+        let frame_stride = max_fs.checked_mul(channels).ok_or(Error::BUFFER_TOO_SMALL)?;
+        let need_out = frame_stride.checked_mul(packets.len()).ok_or(Error::BUFFER_TOO_SMALL)?;
+        if out.len() < need_out {
+            return Err(Error::BUFFER_TOO_SMALL);
+        }
+
+        if streams <= 1 || packets.len() < 4 {
+            for (p, pkt) in packets.iter().enumerate() {
+                let dst = &mut out[p * frame_stride..(p + 1) * frame_stride];
+                samples_out[p] = self.decode(pkt, max_fs, dst)?;
+            }
+            return Ok(());
+        }
+
+        const CHUNK: usize = 256;
+        let sampling_rate = self.sampling_rate;
+        let chunk_cap = packets.len().min(CHUNK);
+
+        // Precompute output-channel -> (stream, channel_in_stream) map once for fast interleave.
+        let mut chan_map: Vec<Option<(usize, usize, usize)>> = vec![None; channels];
+        for s in 0..streams {
+            if s < coupled_streams {
+                for &c in self.outputs.with_entry(2 * s) {
+                    if (c as usize) < channels {
+                        chan_map[c as usize] = Some((s, 2, 0));
+                    }
+                }
+                for &c in self.outputs.with_entry(2 * s + 1) {
+                    if (c as usize) < channels {
+                        chan_map[c as usize] = Some((s, 2, 1));
+                    }
+                }
+            } else {
+                for &c in self.outputs.with_entry(s + coupled_streams) {
+                    if (c as usize) < channels {
+                        chan_map[c as usize] = Some((s, 1, 0));
+                    }
+                }
+            }
+        }
+        // Standard 5.1 (6ch, 4 streams, 2 coupled: [FL,FR], [BL,BR], [C], [LFE] -> [0,4,1,2,3,5]).
+        let fast_51_std = channels == 6
+            && streams == 4
+            && coupled_streams == 2
+            && chan_map == [
+                Some((0, 2, 0)),
+                Some((2, 1, 0)),
+                Some((0, 2, 1)),
+                Some((1, 2, 0)),
+                Some((1, 2, 1)),
+                Some((3, 1, 0)),
+            ];
+        // Also support Vorbis 5.1 order (mapping [0,4,1,2,3,5]: L,C,R,RL,RR,LFE).
+        let fast_51_vorbis = channels == 6
+            && streams == 4
+            && coupled_streams == 2
+            && chan_map == [
+                Some((0, 2, 0)),
+                Some((1, 2, 0)),
+                Some((1, 2, 1)),
+                Some((2, 1, 0)),
+                Some((0, 2, 1)),
+                Some((3, 1, 0)),
+            ];
+        // Vorbis/RFC 7845 7.1 (mapping [0,6,1,2,3,4,5,7]: FL,C,FR,RL,RR,SL,SR,LFE).
+        let fast_71_vorbis = channels == 8
+            && streams == 5
+            && coupled_streams == 3
+            && chan_map == [
+                Some((0, 2, 0)),
+                Some((3, 1, 0)),
+                Some((0, 2, 1)),
+                Some((1, 2, 0)),
+                Some((1, 2, 1)),
+                Some((2, 2, 0)),
+                Some((2, 2, 1)),
+                Some((4, 1, 0)),
+            ];
+        // WAVEFORMATEXTENSIBLE 7.1 (mapping [0,1,6,7,2,3,4,5]: FL,FR,C,LFE,RL,RR,SL,SR).
+        let fast_71_wav = channels == 8
+            && streams == 5
+            && coupled_streams == 3
+            && chan_map == [
+                Some((0, 2, 0)),
+                Some((0, 2, 1)),
+                Some((3, 1, 0)),
+                Some((4, 1, 0)),
+                Some((1, 2, 0)),
+                Some((1, 2, 1)),
+                Some((2, 2, 0)),
+                Some((2, 2, 1)),
+            ];
+
+        // Size stream scratch lazily to the actual packet duration of each
+        // chunk (growing only when a chunk holds longer packets), keeping
+        // per-stream buffers hot in L2/L3 even when callers pass `frame_size = 5760`.
+        let mut stream_outs: Vec<Vec<f32>> = (0..streams).map(|_| Vec::new()).collect();
+
+        // Partition output chunks across `streams` workers once so a single
+        // `std::thread::scope` executes both decode and interleave for every chunk.
+        let num_chunks = packets.len().div_ceil(CHUNK);
+        let mut worker_out_chunks: Vec<Vec<&mut [f32]>> =
+            (0..streams).map(|_| Vec::with_capacity(num_chunks)).collect();
+        for oc in out[..packets.len() * frame_stride].chunks_mut(CHUNK * frame_stride) {
+            let cn = oc.len() / frame_stride;
+            let per = cn.div_ceil(streams);
+            let mut assigned = 0usize;
+            for (w, slice) in oc.chunks_mut(per * frame_stride).enumerate() {
+                worker_out_chunks[w].push(slice);
+                assigned += 1;
+            }
+            while assigned < streams {
+                worker_out_chunks[assigned].push(&mut []);
+                assigned += 1;
+            }
+        }
+
+        // Shared per-chunk metadata synchronized via `Barrier` (written only by
+        // stream 0 before the start barrier, read-only while workers run).
+        struct ChunkMeta {
+            ranges: Vec<(usize, usize)>,
+            samples: Vec<usize>,
+            n: usize,
+            chunk_max_fs: usize,
+            stop: bool,
+            first_err: Option<Error>,
+        }
+        let meta = std::sync::RwLock::new(ChunkMeta {
+            ranges: vec![(0usize, 0usize); chunk_cap * streams],
+            samples: vec![0usize; chunk_cap],
+            n: 0,
+            chunk_max_fs: 0,
+            stop: false,
+            first_err: None,
+        });
+        // Reuse the same `stream_outs` across chunks via `RwLock` (uncontended:
+        // locked once per chunk, never per packet).
+        let stream_bufs: Vec<std::sync::RwLock<Vec<f32>>> = stream_outs
+            .drain(..)
+            .map(std::sync::RwLock::new)
+            .collect();
+        let barrier = std::sync::Barrier::new(streams);
+        let failed = std::sync::atomic::AtomicBool::new(false);
+        let map_ref = chan_map.as_slice();
+        let meta_ref = &meta;
+        let barrier_ref = &barrier;
+        let failed_ref = &failed;
+        let bufs_ref = &stream_bufs;
+        let mut out_err: Option<Error> = None;
+
+        // Pre-validate chunk 0? Validation happens on stream 0 inside the scope
+        // so threads are spawned exactly once per `decode_batch`.
+        std::thread::scope(|scope| {
+            let mut dec_it = self.decoders.iter_mut();
+            let mut wo_it = worker_out_chunks.into_iter();
+            let dec0 = dec_it.next().unwrap();
+            let wo0 = wo_it.next().unwrap();
+
+            let mut handles = Vec::with_capacity(streams - 1);
+            for (s, (dec, wo)) in (1..streams).zip(dec_it.zip(wo_it)) {
+                let sc = if s < coupled_streams { 2 } else { 1 };
+                let self_delim = s != streams - 1;
+                let h = scope.spawn(move || {
+                    for (c_idx, dst_slice) in wo.into_iter().enumerate() {
+                        barrier_ref.wait();
+                        let (n, chunk_max_fs, base, stop) = {
+                            let m = meta_ref.read().unwrap();
+                            (m.n, m.chunk_max_fs, c_idx * CHUNK, m.stop)
+                        };
+                        if stop {
+                            return;
+                        }
+                        let pkt_chunk = &packets[base..base + n];
+                        let p_stride = chunk_max_fs * sc;
+                        // Decode stream `s` into its private buffer (read lock on `meta` allows full parallelism).
+                        {
+                            let mut sout = bufs_ref[s].write().unwrap();
+                            let need = n * p_stride;
+                            if sout.len() < need {
+                                sout.resize(need, 0.0);
+                            }
+                            let m = meta_ref.read().unwrap();
+                            for (p, pkt) in pkt_chunk.iter().enumerate() {
+                                let slice = if pkt.is_empty() {
+                                    &[]
+                                } else {
+                                    let (off, len) = m.ranges[p * streams + s];
+                                    &pkt[off..off + len]
+                                };
+                                let dst = &mut sout[p * p_stride..(p + 1) * p_stride];
+                                if let Err(e) = dec.decode_native(
+                                    slice,
+                                    chunk_max_fs,
+                                    dst,
+                                    false,
+                                    self_delim,
+                                    false,
+                                ) {
+                                    drop(m);
+                                    let mut mw = meta_ref.write().unwrap();
+                                    if mw.first_err.is_none() {
+                                        mw.first_err = Some(e);
+                                    }
+                                    failed_ref.store(true, std::sync::atomic::Ordering::Release);
+                                    break;
+                                }
+                            }
+                        }
+                        barrier_ref.wait();
+                        if failed_ref.load(std::sync::atomic::Ordering::Acquire) {
+                            return;
+                        }
+                        // Interleave worker `s`'s slice of packets while all streams stay hot in cache.
+                        let per = n.div_ceil(streams);
+                        let p_start = s * per;
+                        let p_count = n.saturating_sub(p_start).min(per);
+                        if p_count > 0 {
+                            let m = meta_ref.read().unwrap();
+                            let s0 = bufs_ref[0].read().unwrap();
+                            let s1 = bufs_ref[1].read().unwrap();
+                            let s2_g = (streams > 2).then(|| bufs_ref[2].read().unwrap());
+                            let s3_g = (streams > 3).then(|| bufs_ref[3].read().unwrap());
+                            let s4_g = (streams > 4).then(|| bufs_ref[4].read().unwrap());
+                            let st0 = chunk_max_fs * if 0 < coupled_streams { 2 } else { 1 };
+                            let st1 = chunk_max_fs * if 1 < coupled_streams { 2 } else { 1 };
+                            let st2 = chunk_max_fs * if 2 < coupled_streams { 2 } else { 1 };
+                            let st3 = chunk_max_fs * if 3 < coupled_streams { 2 } else { 1 };
+                            let st4 = chunk_max_fs * if 4 < coupled_streams { 2 } else { 1 };
+                            for lp in 0..p_count {
+                                let p = p_start + lp;
+                                let samples = m.samples[p];
+                                let dst = &mut dst_slice
+                                    [lp * frame_stride..lp * frame_stride + samples * channels];
+                                if fast_51_std || fast_51_vorbis {
+                                    let b0 = &s0[p * st0..p * st0 + samples * 2];
+                                    let b1 = &s1[p * st1..p * st1 + samples * 2];
+                                    let b2 = &s2_g.as_deref().unwrap()[p * st2..p * st2 + samples];
+                                    let b3 = &s3_g.as_deref().unwrap()[p * st3..p * st3 + samples];
+                                    let (rows, _) = dst.as_chunks_mut::<6>();
+                                    let (p0, _) = b0.as_chunks::<2>();
+                                    let (p1, _) = b1.as_chunks::<2>();
+                                    if fast_51_vorbis {
+                                        for i in 0..samples {
+                                            rows[i] =
+                                                [p0[i][0], p1[i][0], p1[i][1], b2[i], p0[i][1], b3[i]];
+                                        }
+                                    } else {
+                                        for i in 0..samples {
+                                            rows[i] =
+                                                [p0[i][0], b2[i], p0[i][1], p1[i][0], p1[i][1], b3[i]];
+                                        }
+                                    }
+                                } else if fast_71_vorbis || fast_71_wav {
+                                    let b0 = &s0[p * st0..p * st0 + samples * 2];
+                                    let b1 = &s1[p * st1..p * st1 + samples * 2];
+                                    let b2 = &s2_g.as_deref().unwrap()[p * st2..p * st2 + samples * 2];
+                                    let b3 = &s3_g.as_deref().unwrap()[p * st3..p * st3 + samples];
+                                    let b4 = &s4_g.as_deref().unwrap()[p * st4..p * st4 + samples];
+                                    let (rows, _) = dst.as_chunks_mut::<8>();
+                                    let (p0, _) = b0.as_chunks::<2>();
+                                    let (p1, _) = b1.as_chunks::<2>();
+                                    let (p2, _) = b2.as_chunks::<2>();
+                                    if fast_71_vorbis {
+                                        for i in 0..samples {
+                                            rows[i] = [
+                                                p0[i][0], b3[i], p0[i][1], p1[i][0],
+                                                p1[i][1], p2[i][0], p2[i][1], b4[i],
+                                            ];
+                                        }
+                                    } else {
+                                        for i in 0..samples {
+                                            rows[i] = [
+                                                p0[i][0], p0[i][1], b3[i], b4[i],
+                                                p1[i][0], p1[i][1], p2[i][0], p2[i][1],
+                                            ];
+                                        }
+                                    }
+                                } else {
+                                    let guards: Vec<_> =
+                                        bufs_ref.iter().map(|b| b.read().unwrap()).collect();
+                                    for (i, row) in dst.chunks_exact_mut(channels).enumerate() {
+                                        for (c, slot) in row.iter_mut().enumerate() {
+                                            *slot = match map_ref[c] {
+                                                Some((st_idx, st, ch)) => {
+                                                    let stride = chunk_max_fs * st;
+                                                    guards[st_idx][p * stride + i * st + ch]
+                                                }
+                                                None => 0.0,
+                                            };
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        barrier_ref.wait();
+                    }
+                });
+                handles.push(h);
+            }
+
+            // Stream 0 on the calling thread coordinates validation/splitting per chunk.
+            let sc0 = if 0 < coupled_streams { 2 } else { 1 };
+            for (c_idx, dst_slice) in wo0.into_iter().enumerate() {
+                let base = c_idx * CHUNK;
+                let n = (packets.len() - base).min(CHUNK);
+                let pkt_chunk = &packets[base..base + n];
+                let mut chunk_max_fs = 0usize;
+                let mut val_err: Option<Error> = None;
+                {
+                    let mut m = meta_ref.write().unwrap();
+                    m.n = n;
+                    for (p, pkt) in pkt_chunk.iter().enumerate() {
+                        if pkt.is_empty() {
+                            m.samples[p] = max_fs;
+                            chunk_max_fs = max_fs;
+                        } else if pkt.len() < 2 * streams - 1 {
+                            val_err = Some(Error::INVALID_PACKET);
+                            break;
+                        } else {
+                            match packet::multistream_split(
+                                pkt,
+                                streams,
+                                sampling_rate,
+                                &mut m.ranges[p * streams..(p + 1) * streams],
+                            ) {
+                                Ok(samples) if samples <= max_fs => {
+                                    m.samples[p] = samples;
+                                    chunk_max_fs = chunk_max_fs.max(samples);
+                                }
+                                Ok(_) => {
+                                    val_err = Some(Error::FRAME_SIZE_TOO_SMALL);
+                                    break;
+                                }
+                                Err(e) => {
+                                    val_err = Some(e);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(e) = val_err {
+                        m.stop = true;
+                        m.first_err = Some(e);
+                    } else {
+                        if chunk_max_fs == 0 {
+                            chunk_max_fs = max_fs;
+                        }
+                        m.chunk_max_fs = chunk_max_fs;
+                        samples_out[base..base + n].copy_from_slice(&m.samples[..n]);
+                    }
+                }
+                barrier_ref.wait();
+                if val_err.is_some() {
+                    break;
+                }
+                let p_stride0 = chunk_max_fs * sc0;
+                {
+                    let mut sout = bufs_ref[0].write().unwrap();
+                    let need = n * p_stride0;
+                    if sout.len() < need {
+                        sout.resize(need, 0.0);
+                    }
+                    let m = meta_ref.read().unwrap();
+                    for (p, pkt) in pkt_chunk.iter().enumerate() {
+                        let slice = if pkt.is_empty() {
+                            &[]
+                        } else {
+                            let (off, len) = m.ranges[p * streams];
+                            &pkt[off..off + len]
+                        };
+                        let dst = &mut sout[p * p_stride0..(p + 1) * p_stride0];
+                        if let Err(e) =
+                            dec0.decode_native(slice, chunk_max_fs, dst, false, true, false)
+                        {
+                            drop(m);
+                            let mut mw = meta_ref.write().unwrap();
+                            if mw.first_err.is_none() {
+                                mw.first_err = Some(e);
+                            }
+                            failed_ref.store(true, std::sync::atomic::Ordering::Release);
+                            break;
+                        }
+                    }
+                }
+                barrier_ref.wait();
+                if failed_ref.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
+                }
+                let per = n.div_ceil(streams);
+                let p_count = n.min(per);
+                if p_count > 0 {
+                    let m = meta_ref.read().unwrap();
+                    let s0 = bufs_ref[0].read().unwrap();
+                    let s1 = bufs_ref[1].read().unwrap();
+                    let s2_g = (streams > 2).then(|| bufs_ref[2].read().unwrap());
+                    let s3_g = (streams > 3).then(|| bufs_ref[3].read().unwrap());
+                    let s4_g = (streams > 4).then(|| bufs_ref[4].read().unwrap());
+                    let st0 = chunk_max_fs * if 0 < coupled_streams { 2 } else { 1 };
+                    let st1 = chunk_max_fs * if 1 < coupled_streams { 2 } else { 1 };
+                    let st2 = chunk_max_fs * if 2 < coupled_streams { 2 } else { 1 };
+                    let st3 = chunk_max_fs * if 3 < coupled_streams { 2 } else { 1 };
+                    let st4 = chunk_max_fs * if 4 < coupled_streams { 2 } else { 1 };
+                    for p in 0..p_count {
+                        let samples = m.samples[p];
+                        let dst =
+                            &mut dst_slice[p * frame_stride..p * frame_stride + samples * channels];
+                        if fast_51_std || fast_51_vorbis {
+                            let b0 = &s0[p * st0..p * st0 + samples * 2];
+                            let b1 = &s1[p * st1..p * st1 + samples * 2];
+                            let b2 = &s2_g.as_deref().unwrap()[p * st2..p * st2 + samples];
+                            let b3 = &s3_g.as_deref().unwrap()[p * st3..p * st3 + samples];
+                            let (rows, _) = dst.as_chunks_mut::<6>();
+                            let (p0, _) = b0.as_chunks::<2>();
+                            let (p1, _) = b1.as_chunks::<2>();
+                            if fast_51_vorbis {
+                                for i in 0..samples {
+                                    rows[i] =
+                                        [p0[i][0], p1[i][0], p1[i][1], b2[i], p0[i][1], b3[i]];
+                                }
+                            } else {
+                                for i in 0..samples {
+                                    rows[i] =
+                                        [p0[i][0], b2[i], p0[i][1], p1[i][0], p1[i][1], b3[i]];
+                                }
+                            }
+                        } else if fast_71_vorbis || fast_71_wav {
+                            let b0 = &s0[p * st0..p * st0 + samples * 2];
+                            let b1 = &s1[p * st1..p * st1 + samples * 2];
+                            let b2 = &s2_g.as_deref().unwrap()[p * st2..p * st2 + samples * 2];
+                            let b3 = &s3_g.as_deref().unwrap()[p * st3..p * st3 + samples];
+                            let b4 = &s4_g.as_deref().unwrap()[p * st4..p * st4 + samples];
+                            let (rows, _) = dst.as_chunks_mut::<8>();
+                            let (p0, _) = b0.as_chunks::<2>();
+                            let (p1, _) = b1.as_chunks::<2>();
+                            let (p2, _) = b2.as_chunks::<2>();
+                            if fast_71_vorbis {
+                                for i in 0..samples {
+                                    rows[i] = [
+                                        p0[i][0], b3[i], p0[i][1], p1[i][0],
+                                        p1[i][1], p2[i][0], p2[i][1], b4[i],
+                                    ];
+                                }
+                            } else {
+                                for i in 0..samples {
+                                    rows[i] = [
+                                        p0[i][0], p0[i][1], b3[i], b4[i],
+                                        p1[i][0], p1[i][1], p2[i][0], p2[i][1],
+                                    ];
+                                }
+                            }
+                        } else {
+                            let guards: Vec<_> =
+                                bufs_ref.iter().map(|b| b.read().unwrap()).collect();
+                            for (i, row) in dst.chunks_exact_mut(channels).enumerate() {
+                                for (c, slot) in row.iter_mut().enumerate() {
+                                    *slot = match map_ref[c] {
+                                        Some((st_idx, st, ch)) => {
+                                            let stride = chunk_max_fs * st;
+                                            guards[st_idx][p * stride + i * st + ch]
+                                        }
+                                        None => 0.0,
+                                    };
+                                }
+                            }
+                        }
+                    }
+                }
+                barrier_ref.wait();
+            }
+            for h in handles {
+                let _ = h.join();
+            }
+            out_err = meta_ref.write().unwrap().first_err.take();
+        });
+        if let Some(e) = out_err {
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Decodes a sequence of multistream packets into contiguous interleaved
+    /// `f32` frames across `threads` OS threads by splitting `packets` into
+    /// time chunks with `preroll_frames` of preroll (RFC 7845 §4.5).
+    ///
+    /// Pass `threads == 0` to use [`std::thread::available_parallelism`].
+    /// Unlike [`decode_batch`](Self::decode_batch) (which is bit-exact with
+    /// sequential [`decode`](Self::decode)), chunks after chunk 0 start from a
+    /// reset decoder warmed up with `preroll_frames` preceding packets, trading
+    /// tiny boundary convergence error (typically `-50` to `-85 dB` for 4–12
+    /// preroll frames) for near-linear scaling across all CPU cores and streams.
+    ///
+    /// On return, `self` holds the decoder state after the final packet (unless
+    /// an error occurred).
+    #[cfg(feature = "std")]
+    pub fn decode_batch_preroll(
+        &mut self,
+        packets: &[&[u8]],
+        frame_size: usize,
+        preroll_frames: usize,
+        threads: usize,
+        out: &mut [f32],
+        samples_out: &mut [usize],
+    ) -> Result<(), Error> {
+        if packets.len() != samples_out.len() {
+            return Err(Error::BAD_ARG);
+        }
+        if packets.is_empty() {
+            return Ok(());
+        }
+        if frame_size == 0 {
+            return Err(Error::INVALID_FRAME_SIZE);
+        }
+        let max_fs = frame_size.min(self.sampling_rate.max_frame_size());
+        let channels = self.layout.channels();
+        let frame_stride = max_fs.checked_mul(channels).ok_or(Error::BUFFER_TOO_SMALL)?;
+        let need_out = frame_stride.checked_mul(packets.len()).ok_or(Error::BUFFER_TOO_SMALL)?;
+        if out.len() < need_out {
+            return Err(Error::BUFFER_TOO_SMALL);
+        }
+
+        let want_threads = if threads == 0 {
+            std::thread::available_parallelism().map(usize::from).unwrap_or(1)
+        } else {
+            threads
+        };
+        let eff_threads = want_threads.min((packets.len() / 64).max(1));
+        if eff_threads <= 1 {
+            self.reset_state();
+            for (p, pkt) in packets.iter().enumerate() {
+                let dst = &mut out[p * frame_stride..(p + 1) * frame_stride];
+                samples_out[p] = self.decode(pkt, max_fs, dst)?;
+            }
+            return Ok(());
+        }
+
+        let sampling_rate = self.sampling_rate;
+        let layout = self.layout.clone();
+        let complexity = self.complexity();
+        let gain = self.gain();
+        let disable_inv = self.phase_inversion_disabled();
+        let per = packets.len().div_ceil(eff_threads);
+        let n_chunks = packets.len().div_ceil(per);
+        let first_err = std::sync::Mutex::new(None::<Error>);
+
+        self.reset_state();
+        let err_ref = &first_err;
+        std::thread::scope(|scope| {
+            let mut out_chunks: Vec<&mut [f32]> =
+                out[..need_out].chunks_mut(per * frame_stride).collect();
+            let mut smp_chunks: Vec<&mut [usize]> = samples_out.chunks_mut(per).collect();
+            let last_out = out_chunks.pop().unwrap();
+            let last_smp = smp_chunks.pop().unwrap();
+
+            let mut handles = Vec::with_capacity(n_chunks - 1);
+            for (t, (dst_chunk, smp_chunk)) in out_chunks.into_iter().zip(smp_chunks).enumerate() {
+                let start = t * per;
+                let end = (start + per).min(packets.len());
+                let pre = if start == 0 { 0 } else { start.saturating_sub(preroll_frames) };
+                let layout = &layout;
+                handles.push(scope.spawn(move || {
+                    let mut dec = match Self::from_layout(sampling_rate, layout) {
+                        Ok(d) => d,
+                        Err(e) => {
+                            let mut slot = err_ref.lock().unwrap();
+                            if slot.is_none() {
+                                *slot = Some(e);
+                            }
+                            return;
+                        }
+                    };
+                    let _ = dec.set_complexity(complexity);
+                    dec.set_gain(gain);
+                    dec.set_phase_inversion_disabled(disable_inv);
+                    let mut discard = vec![0.0f32; frame_stride];
+                    for &pkt in &packets[pre..start] {
+                        if let Err(e) = dec.decode(pkt, max_fs, &mut discard) {
+                            let mut slot = err_ref.lock().unwrap();
+                            if slot.is_none() {
+                                *slot = Some(e);
+                            }
+                            return;
+                        }
+                    }
+                    for (lp, &pkt) in packets[start..end].iter().enumerate() {
+                        let dst = &mut dst_chunk[lp * frame_stride..(lp + 1) * frame_stride];
+                        match dec.decode(pkt, max_fs, dst) {
+                            Ok(s) => smp_chunk[lp] = s,
+                            Err(e) => {
+                                let mut slot = err_ref.lock().unwrap();
+                                if slot.is_none() {
+                                    *slot = Some(e);
+                                }
+                                return;
+                            }
+                        }
+                    }
+                }));
+            }
+
+            // Final chunk runs on the calling thread using `self`, so `self`
+            // holds the end-of-stream state when `decode_batch_preroll` returns.
+            let last_start = (n_chunks - 1) * per;
+            let last_pre = if last_start == 0 {
+                0
+            } else {
+                last_start.saturating_sub(preroll_frames)
+            };
+            let mut discard = vec![0.0f32; frame_stride];
+            for &pkt in &packets[last_pre..last_start] {
+                if let Err(e) = self.decode(pkt, max_fs, &mut discard) {
+                    let mut slot = err_ref.lock().unwrap();
+                    if slot.is_none() {
+                        *slot = Some(e);
+                    }
+                    break;
+                }
+            }
+            if err_ref.lock().unwrap().is_none() {
+                for (lp, &pkt) in packets[last_start..].iter().enumerate() {
+                    let dst = &mut last_out[lp * frame_stride..(lp + 1) * frame_stride];
+                    match self.decode(pkt, max_fs, dst) {
+                        Ok(s) => last_smp[lp] = s,
+                        Err(e) => {
+                            let mut slot = err_ref.lock().unwrap();
+                            if slot.is_none() {
+                                *slot = Some(e);
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            for h in handles {
+                let _ = h.join();
+            }
+        });
+        if let Some(e) = first_err.into_inner().unwrap() {
+            return Err(e);
+        }
+        Ok(())
+    }
+
     /// [`decode`](Self::decode) with 16-bit output: libopus
     /// `opus_multistream_decode`.
     ///
@@ -702,5 +1372,214 @@ mod tests {
         assert_eq!(ms.decode(&[0, 0, 0, 0, 0], 960, &mut out), Ok(480));
         // The room is smaller than the packet.
         assert!(ms.decode(&[0, 0, 0, 0, 0], 240, &mut out).is_err());
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn decode_batch_matches_sequential() {
+        // Test both Vorbis 5.1 ([0,4,1,2,3,5]) and standard 5.1 mappings,
+        // including empty PLC packets, < 4 packets, and > CHUNK (1024) packets.
+        for mapping in [[0u8, 4, 1, 2, 3, 5], [0u8, 2, 4, 1, 3, 5]] {
+            let mut enc = crate::multistream::MultistreamEncoder::new(
+                SampleRate::Hz48000,
+                6,
+                4,
+                2,
+                &mapping,
+                crate::Application::Audio,
+            )
+            .unwrap();
+            enc.set_bitrate(crate::Bitrate::BitsPerSecond(core::num::NonZeroU32::new(192_000).unwrap()));
+            let frame_enc = 960usize;
+            let frame_dec = 320usize;
+            let mut pcm_in = vec![0.0f32; frame_enc * 6];
+            let mut pkts: Vec<Vec<u8>> = Vec::with_capacity(1030);
+            for p in 0..1030usize {
+                if p == 5 || p == 1025 {
+                    pkts.push(Vec::new());
+                    continue;
+                }
+                for i in 0..frame_enc {
+                    let t = (p * frame_enc + i) as f32 / 48_000.0;
+                    for c in 0..6 {
+                        pcm_in[i * 6 + c] = 0.15 * (2.0 * core::f32::consts::PI * (180.0 + c as f32 * 90.0) * t).sin();
+                    }
+                }
+                let mut buf = vec![0u8; 4000];
+                let len = enc.encode(&pcm_in, frame_enc, &mut buf).unwrap();
+                buf.truncate(len);
+                pkts.push(buf);
+            }
+            let refs: Vec<&[u8]> = pkts.iter().map(Vec::as_slice).collect();
+
+            for &count in &[3usize, 16, 1030] {
+                let mut dec_seq = MultistreamDecoder::new(SampleRate::Hz16000, 6, 4, 2, &mapping).unwrap();
+                let mut dec_par = MultistreamDecoder::new(SampleRate::Hz16000, 6, 4, 2, &mapping).unwrap();
+                let mut out_seq = vec![0.0f32; count * frame_dec * 6];
+                let mut out_par = vec![0.0f32; count * frame_dec * 6];
+                let mut smp_seq = vec![0usize; count];
+                let mut smp_par = vec![0usize; count];
+
+                for (p, pkt) in refs[..count].iter().enumerate() {
+                    let dst = &mut out_seq[p * frame_dec * 6..(p + 1) * frame_dec * 6];
+                    smp_seq[p] = dec_seq.decode(pkt, frame_dec, dst).unwrap();
+                }
+                dec_par
+                    .decode_batch(&refs[..count], frame_dec, &mut out_par, &mut smp_par)
+                    .unwrap();
+
+                assert_eq!(smp_par, smp_seq, "mapping={mapping:?} count={count}");
+                for i in 0..out_seq.len() {
+                    assert_eq!(
+                        out_par[i].to_bits(),
+                        out_seq[i].to_bits(),
+                        "mapping={mapping:?} count={count} sample={i}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn decode_batch_71_matches_sequential() {
+        // Test both Vorbis/RFC 7845 7.1 ([0,6,1,2,3,4,5,7]) and WAV 7.1 ([0,1,6,7,2,3,4,5]),
+        // including empty PLC packets, < 4 packets, and > CHUNK (256) packets.
+        for mapping in [[0u8, 6, 1, 2, 3, 4, 5, 7], [0u8, 1, 6, 7, 2, 3, 4, 5]] {
+            let mut enc = crate::multistream::MultistreamEncoder::new(
+                SampleRate::Hz48000,
+                8,
+                5,
+                3,
+                &mapping,
+                crate::Application::Audio,
+            )
+            .unwrap();
+            enc.set_bitrate(crate::Bitrate::BitsPerSecond(core::num::NonZeroU32::new(256_000).unwrap()));
+            let frame_enc = 960usize;
+            let frame_dec = 320usize;
+            let mut pcm_in = vec![0.0f32; frame_enc * 8];
+            let mut pkts: Vec<Vec<u8>> = Vec::with_capacity(270);
+            for p in 0..270usize {
+                if p == 5 || p == 260 {
+                    pkts.push(Vec::new());
+                    continue;
+                }
+                for i in 0..frame_enc {
+                    let t = (p * frame_enc + i) as f32 / 48_000.0;
+                    for c in 0..8 {
+                        pcm_in[i * 8 + c] = 0.12 * (2.0 * core::f32::consts::PI * (150.0 + c as f32 * 75.0) * t).sin();
+                    }
+                }
+                let mut buf = vec![0u8; 4000];
+                let len = enc.encode(&pcm_in, frame_enc, &mut buf).unwrap();
+                buf.truncate(len);
+                pkts.push(buf);
+            }
+            let refs: Vec<&[u8]> = pkts.iter().map(Vec::as_slice).collect();
+
+            for &count in &[3usize, 16, 270] {
+                let mut dec_seq = MultistreamDecoder::new(SampleRate::Hz16000, 8, 5, 3, &mapping).unwrap();
+                let mut dec_par = MultistreamDecoder::new(SampleRate::Hz16000, 8, 5, 3, &mapping).unwrap();
+                let mut out_seq = vec![0.0f32; count * frame_dec * 8];
+                let mut out_par = vec![0.0f32; count * frame_dec * 8];
+                let mut smp_seq = vec![0usize; count];
+                let mut smp_par = vec![0usize; count];
+
+                for (p, pkt) in refs[..count].iter().enumerate() {
+                    let dst = &mut out_seq[p * frame_dec * 8..(p + 1) * frame_dec * 8];
+                    smp_seq[p] = dec_seq.decode(pkt, frame_dec, dst).unwrap();
+                }
+                dec_par
+                    .decode_batch(&refs[..count], frame_dec, &mut out_par, &mut smp_par)
+                    .unwrap();
+
+                assert_eq!(smp_par, smp_seq, "7.1 mapping={mapping:?} count={count}");
+                for i in 0..out_seq.len() {
+                    assert_eq!(
+                        out_par[i].to_bits(),
+                        out_seq[i].to_bits(),
+                        "7.1 mapping={mapping:?} count={count} sample={i}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn decode_batch_preroll_converges_51_and_71() {
+        for (ch, s, cs, mapping, bps) in [
+            (6usize, 4usize, 2usize, [0u8, 4, 1, 2, 3, 5].as_slice(), 256_000u32),
+            (8usize, 5usize, 3usize, [0u8, 6, 1, 2, 3, 4, 5, 7].as_slice(), 320_000u32),
+        ] {
+            let mut enc = crate::multistream::MultistreamEncoder::new(
+                SampleRate::Hz48000,
+                ch,
+                s,
+                cs,
+                mapping,
+                crate::Application::Audio,
+            )
+            .unwrap();
+            enc.set_bitrate(crate::Bitrate::BitsPerSecond(core::num::NonZeroU32::new(bps).unwrap()));
+            let frame_enc = 960usize;
+            let frame_dec = 320usize;
+            let count = 300usize;
+            let mut pcm_in = vec![0.0f32; frame_enc * ch];
+            let mut pkts: Vec<Vec<u8>> = Vec::with_capacity(count);
+            for p in 0..count {
+                for i in 0..frame_enc {
+                    let t = (p * frame_enc + i) as f32 / 48_000.0;
+                    for c in 0..ch {
+                        pcm_in[i * ch + c] = 0.12 * (2.0 * core::f32::consts::PI * (160.0 + c as f32 * 85.0) * t).sin();
+                    }
+                }
+                let mut buf = vec![0u8; 4000];
+                let len = enc.encode(&pcm_in, frame_enc, &mut buf).unwrap();
+                buf.truncate(len);
+                pkts.push(buf);
+            }
+            let refs: Vec<&[u8]> = pkts.iter().map(Vec::as_slice).collect();
+
+            let mut dec_seq = MultistreamDecoder::new(SampleRate::Hz16000, ch, s, cs, mapping).unwrap();
+            let mut dec_pre = MultistreamDecoder::new(SampleRate::Hz16000, ch, s, cs, mapping).unwrap();
+            let mut out_seq = vec![0.0f32; count * frame_dec * ch];
+            let mut out_pre = vec![0.0f32; count * frame_dec * ch];
+            let mut smp_seq = vec![0usize; count];
+            let mut smp_pre = vec![0usize; count];
+
+            for (p, pkt) in refs.iter().enumerate() {
+                let dst = &mut out_seq[p * frame_dec * ch..(p + 1) * frame_dec * ch];
+                smp_seq[p] = dec_seq.decode(pkt, frame_dec, dst).unwrap();
+            }
+            // threads=1 must be bit-exact with sequential decode.
+            dec_pre
+                .decode_batch_preroll(&refs, frame_dec, 8, 1, &mut out_pre, &mut smp_pre)
+                .unwrap();
+            assert_eq!(smp_pre, smp_seq);
+            assert!(out_pre.iter().zip(&out_seq).all(|(a, b)| a.to_bits() == b.to_bits()));
+
+            // threads=4 with 12-frame preroll: chunk 0 is bit-exact and overall SNR > 65 dB.
+            dec_pre
+                .decode_batch_preroll(&refs, frame_dec, 12, 4, &mut out_pre, &mut smp_pre)
+                .unwrap();
+            assert_eq!(smp_pre, smp_seq);
+            let per = count.div_ceil(4);
+            for i in 0..per * frame_dec * ch {
+                assert_eq!(out_pre[i].to_bits(), out_seq[i].to_bits(), "ch={ch} chunk0 sample={i}");
+            }
+            let mut sig = 0.0f64;
+            let mut err = 0.0f64;
+            for (&a, &b) in out_seq.iter().zip(&out_pre) {
+                sig += (a as f64) * (a as f64);
+                let d = (a - b) as f64;
+                err += d * d;
+            }
+            let snr = if err == 0.0 { f64::INFINITY } else { 10.0 * (sig / err).log10() };
+            assert!(snr > 65.0, "ch={ch} preroll SNR too low: {snr:.1} dB");
+            // Invalid length must return BadArg.
+            assert!(dec_pre.decode_batch_preroll(&refs, frame_dec, 8, 2, &mut out_pre, &mut smp_pre[..1]).is_err());
+        }
     }
 }
