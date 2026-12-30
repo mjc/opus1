@@ -1317,7 +1317,16 @@ fn quant_partition_leaf<const ENCODE_ONLY: bool>(
                 ctx.rotations.as_deref_mut(),
             )
         } else {
-            alg_unquant(x, n, k, ctx.spread, b_blocks as usize, ctx.rc, gain)
+            alg_unquant_with(
+                x,
+                n,
+                k,
+                ctx.spread,
+                b_blocks as usize,
+                ctx.rc,
+                gain,
+                ctx.rotations.as_deref_mut(),
+            )
         };
     }
     // Without resynthesis the part is not filled and its collapse mask
@@ -2408,6 +2417,143 @@ pub fn quant_all_bands(
         seed,
         0,
         None,
+    );
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+fn quant_all_bands_dec_avx2(
+    m: &CeltMode,
+    start: usize,
+    end: usize,
+    x: &mut [f32],
+    y: Option<&mut [f32]>,
+    collapse_masks: &mut [u32],
+    band_e: &[f32],
+    pulses: &[i32],
+    short_blocks: bool,
+    spread: i32,
+    dual_stereo: &mut bool,
+    intensity: usize,
+    tf_res: &[i32],
+    total_bits: i32,
+    balance: &mut i32,
+    rc: &mut RangeCoder,
+    lm: i32,
+    coded_bands: i32,
+    disable_inv: bool,
+    seed: &mut u32,
+    rotations: &mut RotationCache,
+) {
+    quant_all_bands_impl(
+        false,
+        m,
+        start,
+        end,
+        x,
+        y,
+        collapse_masks,
+        band_e,
+        pulses,
+        short_blocks,
+        spread,
+        dual_stereo,
+        intensity,
+        tf_res,
+        total_bits,
+        balance,
+        rc,
+        lm,
+        coded_bands,
+        true,
+        disable_inv,
+        seed,
+        0,
+        Some(rotations),
+    );
+}
+
+/// `quant_all_bands` for decoding with a cached `RotationCache`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn quant_all_bands_dec_with(
+    m: &CeltMode,
+    start: usize,
+    end: usize,
+    x: &mut [f32],
+    y: Option<&mut [f32]>,
+    collapse_masks: &mut [u32],
+    band_e: &[f32],
+    pulses: &[i32],
+    short_blocks: bool,
+    spread: i32,
+    dual_stereo: &mut bool,
+    intensity: usize,
+    tf_res: &[i32],
+    total_bits: i32,
+    balance: &mut i32,
+    rc: &mut RangeCoder,
+    lm: i32,
+    coded_bands: i32,
+    disable_inv: bool,
+    seed: &mut u32,
+    rotations: &mut RotationCache,
+) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    if crate::compat::x86_has_avx2_fma() {
+        // SAFETY: runtime probe verified AVX2 and FMA.
+        unsafe {
+            quant_all_bands_dec_avx2(
+                m,
+                start,
+                end,
+                x,
+                y,
+                collapse_masks,
+                band_e,
+                pulses,
+                short_blocks,
+                spread,
+                dual_stereo,
+                intensity,
+                tf_res,
+                total_bits,
+                balance,
+                rc,
+                lm,
+                coded_bands,
+                disable_inv,
+                seed,
+                rotations,
+            );
+        }
+        return;
+    }
+    quant_all_bands_impl(
+        false,
+        m,
+        start,
+        end,
+        x,
+        y,
+        collapse_masks,
+        band_e,
+        pulses,
+        short_blocks,
+        spread,
+        dual_stereo,
+        intensity,
+        tf_res,
+        total_bits,
+        balance,
+        rc,
+        lm,
+        coded_bands,
+        true,
+        disable_inv,
+        seed,
+        0,
+        Some(rotations),
     );
 }
 

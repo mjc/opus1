@@ -3468,6 +3468,349 @@ pub(crate) fn alg_quant_with(
     mask
 }
 
+/// Fused PVQ unranking + collapse mask + energy (`ryy`) + resynthesis scale
+/// for x86-64 with AVX2+FMA. Writes directly to `x[..n]` with zero `[i32; MAX_PVQ_N]`
+/// stack buffer, zero separate `extract_collapse_mask` pass, and zero redundant
+/// `y -> f32` write-then-read pass.
+///
+/// # Safety
+/// `pvq_table_covers(n as u32, k as u32)` must hold, `n >= 2`, `k >= 1`,
+/// `i < V(n, k)`, and `x.len() >= n`. AVX2 and FMA must be available.
+/// Exact `1.0 / (1e-15f32 + n as f32).sqrt()` for `0..=64` (replaces `vsqrtss`+`vdivss`).
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+const INV_SQRT_U32: [f32; 65] = [
+    f32::from_bits(0x4bf1433c), f32::from_bits(0x3f800000), f32::from_bits(0x3f3504f3), f32::from_bits(0x3f13cd3a),
+    f32::from_bits(0x3f000000), f32::from_bits(0x3ee4f92e), f32::from_bits(0x3ed105ec), f32::from_bits(0x3ec1848f),
+    f32::from_bits(0x3eb504f3), f32::from_bits(0x3eaaaaab), f32::from_bits(0x3ea1e89b), f32::from_bits(0x3e9a5fb2),
+    f32::from_bits(0x3e93cd3a), f32::from_bits(0x3e8e00d5), f32::from_bits(0x3e88d677), f32::from_bits(0x3e8432a5),
+    f32::from_bits(0x3e800000), f32::from_bits(0x3e785b42), f32::from_bits(0x3e715bef), f32::from_bits(0x3e6aebf5),
+    f32::from_bits(0x3e64f92e), f32::from_bits(0x3e5f7483), f32::from_bits(0x3e5a514a), f32::from_bits(0x3e5584cd),
+    f32::from_bits(0x3e5105ec), f32::from_bits(0x3e4ccccd), f32::from_bits(0x3e48d2ab), f32::from_bits(0x3e4511a3),
+    f32::from_bits(0x3e41848f), f32::from_bits(0x3e3e26eb), f32::from_bits(0x3e3af4ba), f32::from_bits(0x3e37ea74),
+    f32::from_bits(0x3e3504f3), f32::from_bits(0x3e32416a), f32::from_bits(0x3e2f9d53), f32::from_bits(0x3e2d166c),
+    f32::from_bits(0x3e2aaaab), f32::from_bits(0x3e285835), f32::from_bits(0x3e261d5f), f32::from_bits(0x3e23f8a2),
+    f32::from_bits(0x3e21e89b), f32::from_bits(0x3e1fec04), f32::from_bits(0x3e1e01b3), f32::from_bits(0x3e1c2896),
+    f32::from_bits(0x3e1a5fb2), f32::from_bits(0x3e18a61f), f32::from_bits(0x3e16fb06), f32::from_bits(0x3e155da2),
+    f32::from_bits(0x3e13cd3a), f32::from_bits(0x3e124925), f32::from_bits(0x3e10d0c3), f32::from_bits(0x3e0f6381),
+    f32::from_bits(0x3e0e00d5), f32::from_bits(0x3e0ca83f), f32::from_bits(0x3e0b5948), f32::from_bits(0x3e0a137d),
+    f32::from_bits(0x3e08d677), f32::from_bits(0x3e07a1d2), f32::from_bits(0x3e067532), f32::from_bits(0x3e05503e),
+    f32::from_bits(0x3e0432a5), f32::from_bits(0x3e031c1a), f32::from_bits(0x3e020c52), f32::from_bits(0x3e01030a),
+    f32::from_bits(0x3e000000),
+];
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn zero_f32_avx2(ptr: *mut f32, len: usize) {
+    use core::arch::x86_64::*;
+    let z = _mm256_setzero_ps();
+    let mut t = 0usize;
+    while t + 8 <= len {
+        // SAFETY: caller ensures `ptr` is valid for `len` floats.
+        unsafe { _mm256_storeu_ps(ptr.add(t), z) };
+        t += 8;
+    }
+    if t + 4 <= len {
+        // SAFETY: `t + 4 <= len`.
+        unsafe { _mm_storeu_ps(ptr.add(t), _mm256_castps256_ps128(z)) };
+        t += 4;
+    }
+    while t < len {
+        // SAFETY: `t < len`.
+        unsafe { *ptr.add(t) = 0.0 };
+        t += 1;
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline]
+fn inv_sqrt_u32(ryy: u32) -> f32 {
+    if (ryy as usize) < INV_SQRT_U32.len() {
+        INV_SQRT_U32[ryy as usize]
+    } else {
+        1.0 / (1e-15f32 + ryy as f32).sqrt()
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn cwrsi_unquant_avx2<const TRACK_MASK: bool>(
+    x: &mut [f32],
+    mut n: usize,
+    mut k: usize,
+    b: usize,
+    mut i: u32,
+    gain: f32,
+) -> u32 {
+    use core::arch::x86_64::*;
+
+    assert!(x.len() >= n && n >= 2 && k >= 1);
+    let total = n;
+    let x_ptr = x.as_mut_ptr();
+    let n0 = if TRACK_MASK { total / b } else { total };
+
+    let mask_bit = |pos: usize| -> u32 {
+        if !TRACK_MASK {
+            0
+        } else if n0 > 0 && pos / n0 < b {
+            1u32 << (pos / n0)
+        } else {
+            0
+        }
+    };
+
+    // Closed-form O(1) fast exits for k == 1 and k == 2: no loop, no table reads,
+    // no sqrt(ryy)/div, no second scale pass over `x`.
+    if k == 1 {
+        // SAFETY: `x` has length >= `total`, `i < 2 * total`, so `pos < total`.
+        unsafe {
+            zero_f32_avx2(x_ptr, total);
+            let neg = i >= total as u32;
+            let pos = if neg { 2 * total - 1 - i as usize } else { i as usize };
+            *x_ptr.add(pos) = if neg { -gain } else { gain };
+            return if TRACK_MASK { mask_bit(pos) } else { 1 };
+        }
+    }
+    if k == 2 {
+        // SAFETY: `x` has length >= `total`, `i < 2 * total^2`.
+        unsafe {
+            zero_f32_avx2(x_ptr, total);
+            let half = (total * total) as u32;
+            let neg0 = i >= half;
+            let r = if neg0 { i - half } else { half - 1 - i };
+            let m = (r as f32).sqrt() as usize + 1;
+            let pos0 = total - m;
+            let off = if neg0 {
+                r as usize - (m - 1) * (m - 1)
+            } else {
+                m * m - 1 - r as usize
+            };
+            if off == 0 {
+                *x_ptr.add(pos0) = if neg0 { -gain } else { gain };
+                return if TRACK_MASK { mask_bit(pos0) } else { 1 };
+            }
+            let g2 = core::f32::consts::FRAC_1_SQRT_2 * gain;
+            *x_ptr.add(pos0) = if neg0 { -g2 } else { g2 };
+            let rem = off - 1;
+            let neg1 = rem >= m - 1;
+            let pos1 = pos0 + 1 + if neg1 { 2 * (m - 1) - 1 - rem } else { rem };
+            *x_ptr.add(pos1) = if neg1 { -g2 } else { g2 };
+            return if TRACK_MASK {
+                mask_bit(pos0) | mask_bit(pos1)
+            } else {
+                1
+            };
+        }
+    }
+
+    let mut ryy = 0u32;
+    let mut mask = if TRACK_MASK { 0u32 } else { 1u32 };
+    let mut block = 0usize;
+    let mut in_block = 0usize;
+    let mut j = 0usize;
+    let end = total - 2;
+    let sign_bias = _mm256_set1_epi32(i32::MIN);
+
+    // SAFETY: table bounds follow from `pvq_table_covers(total, k_init)`.
+    // Every `x_ptr.add(j)` is strictly below `total <= x.len()`.
+    unsafe {
+        let scale_all = |ryy: u32| {
+            let g = inv_sqrt_u32(ryy) * gain;
+            let vg = _mm256_set1_ps(g);
+            let mut t = 0usize;
+            while t + 8 <= total {
+                let v = _mm256_loadu_ps(x_ptr.add(t));
+                _mm256_storeu_ps(x_ptr.add(t), _mm256_mul_ps(v, vg));
+                t += 8;
+            }
+            while t < total {
+                *x_ptr.add(t) *= g;
+                t += 1;
+            }
+        };
+
+        while j < end {
+            let k0 = k;
+            let (s, p) = if k >= n {
+                let row = CELT_PVQ_U_DATA
+                    .as_ptr()
+                    .add(*CELT_PVQ_U_ROW.get_unchecked(n) as usize);
+                let q = *row.add(k + 1);
+                let s = -((i >= q) as i32);
+                i -= q & (s as u32);
+                let p = 'search: {
+                    while k >= n + 7 {
+                        let v = _mm256_loadu_si256(row.add(k - 7) as *const __m256i);
+                        let vi = _mm256_set1_epi32((i as i32) ^ i32::MIN);
+                        let gt = _mm256_cmpgt_epi32(_mm256_xor_si256(v, sign_bias), vi);
+                        let steps = _mm256_movemask_ps(_mm256_castsi256_ps(gt)).count_ones() as usize;
+                        if steps < 8 {
+                            k -= steps;
+                            break 'search *row.add(k);
+                        }
+                        k -= 8;
+                    }
+                    while k >= n + 3 {
+                        let u0 = *row.add(k);
+                        let u1 = *row.add(k - 1);
+                        let u2 = *row.add(k - 2);
+                        let u3 = *row.add(k - 3);
+                        let steps = (u0 > i) as usize + (u1 > i) as usize + (u2 > i) as usize + (u3 > i) as usize;
+                        if steps < 4 {
+                            k -= steps;
+                            break 'search *row.add(k);
+                        }
+                        k -= 4;
+                    }
+                    if *row.add(n) > i {
+                        k = n;
+                        loop {
+                            k -= 1;
+                            let p = pvq_u_unchecked(k, n);
+                            if p <= i {
+                                break p;
+                            }
+                        }
+                    } else {
+                        let mut pk = *row.add(k);
+                        while pk > i {
+                            k -= 1;
+                            pk = *row.add(k);
+                        }
+                        pk
+                    }
+                };
+                (s, p)
+            } else {
+                let p0 = pvq_u_unchecked(k, n);
+                let q = pvq_u_unchecked(k + 1, n);
+                if p0 <= i && i < q {
+                    i -= p0;
+                    *x_ptr.add(j) = 0.0;
+                    j += 1;
+                    n -= 1;
+                    if TRACK_MASK {
+                        in_block += 1;
+                        if in_block == n0 {
+                            in_block = 0;
+                            block += 1;
+                        }
+                    }
+                    continue;
+                }
+                let s = -((i >= q) as i32);
+                i -= q & (s as u32);
+                let p = loop {
+                    k -= 1;
+                    let p = pvq_u_unchecked(k, n);
+                    if p <= i {
+                        break p;
+                    }
+                };
+                (s, p)
+            };
+            i -= p;
+            let mag = (k0 - k) as u32;
+            let val = (mag as i32 + s) ^ s;
+            *x_ptr.add(j) = val as f32;
+            if mag != 0 {
+                ryy += mag * mag;
+                if TRACK_MASK && block < b {
+                    mask |= 1u32 << block;
+                }
+            }
+            j += 1;
+            n -= 1;
+            if TRACK_MASK {
+                in_block += 1;
+                if in_block == n0 {
+                    in_block = 0;
+                    block += 1;
+                }
+            }
+            if k <= 2 {
+                zero_f32_avx2(x_ptr.add(j), total - j);
+                if k == 1 {
+                    let neg = i >= n as u32;
+                    let pos = j + if neg { 2 * n - 1 - i as usize } else { i as usize };
+                    *x_ptr.add(pos) = if neg { -1.0 } else { 1.0 };
+                    ryy += 1;
+                    if TRACK_MASK {
+                        mask |= mask_bit(pos);
+                    }
+                } else if k == 2 {
+                    let half = (n * n) as u32;
+                    let neg0 = i >= half;
+                    let r = if neg0 { i - half } else { half - 1 - i };
+                    let m = (r as f32).sqrt() as usize + 1;
+                    let pos0 = j + (n - m);
+                    let off = if neg0 {
+                        r as usize - (m - 1) * (m - 1)
+                    } else {
+                        m * m - 1 - r as usize
+                    };
+                    if off == 0 {
+                        *x_ptr.add(pos0) = if neg0 { -2.0 } else { 2.0 };
+                        ryy += 4;
+                        if TRACK_MASK {
+                            mask |= mask_bit(pos0);
+                        }
+                    } else {
+                        *x_ptr.add(pos0) = if neg0 { -1.0 } else { 1.0 };
+                        let rem = off - 1;
+                        let neg1 = rem >= m - 1;
+                        let pos1 = pos0 + 1 + if neg1 { 2 * (m - 1) - 1 - rem } else { rem };
+                        *x_ptr.add(pos1) = if neg1 { -1.0 } else { 1.0 };
+                        ryy += 2;
+                        if TRACK_MASK {
+                            mask |= mask_bit(pos0) | mask_bit(pos1);
+                        }
+                    }
+                }
+                scale_all(ryy);
+                return mask;
+            }
+        }
+        // n == 2
+        let p = 2 * k as u32 + 1;
+        let s = -((i >= p) as i32);
+        i -= p & (s as u32);
+        let k0 = k;
+        k = ((i + 1) >> 1) as usize;
+        if k != 0 {
+            i -= 2 * k as u32 - 1;
+        }
+        let mag0 = (k0 - k) as u32;
+        let val0 = (mag0 as i32 + s) ^ s;
+        *x_ptr.add(end) = val0 as f32;
+        if mag0 != 0 {
+            ryy += mag0 * mag0;
+            if TRACK_MASK && block < b {
+                mask |= 1u32 << block;
+            }
+        }
+        if TRACK_MASK {
+            in_block += 1;
+            if in_block == n0 {
+                block += 1;
+            }
+        }
+        // n == 1
+        let s = -(i as i32);
+        let mag1 = k as u32;
+        let val1 = (mag1 as i32 + s) ^ s;
+        *x_ptr.add(end + 1) = val1 as f32;
+        if mag1 != 0 {
+            ryy += mag1 * mag1;
+            if TRACK_MASK && block < b {
+                mask |= 1u32 << block;
+            }
+        }
+        scale_all(ryy);
+    }
+    mask
+}
+
 #[inline]
 pub fn alg_unquant(
     x: &mut [f32],
@@ -3478,20 +3821,66 @@ pub fn alg_unquant(
     rc: &mut RangeCoder,
     gain: f32,
 ) -> u32 {
+    alg_unquant_with(x, n, k, spread, stride, rc, gain, None)
+}
+
+#[inline]
+pub(crate) fn alg_unquant_with(
+    x: &mut [f32],
+    n: usize,
+    k: i32,
+    spread: i32,
+    stride: usize,
+    rc: &mut RangeCoder,
+    gain: f32,
+    rotations: Option<&mut RotationCache>,
+) -> u32 {
     // A band never has more than MAX_PVQ_N values, the size of the buffer
     // below.
     assert!(n <= MAX_PVQ_N, "band of {n} values exceeds MAX_PVQ_N");
-    let mut y_mu = [MaybeUninit::<i32>::uninit(); MAX_PVQ_N];
-    let y = decode_pulses_uninit(&mut y_mu[..n], n as u32, k as u32, rc);
 
-    let mask = extract_collapse_mask(y, n, stride);
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    let mask = if k > 0
+        && n >= 2
+        && pvq_table_covers(n as u32, k as u32)
+        && crate::compat::x86_has_avx2_fma()
+    {
+        // SAFETY: the table covers `(n, k)` and runtime probe verified AVX2+FMA.
+        let ft = unsafe { pvq_v_unchecked(n as u32, k as u32) }.min(u32::MAX as u64) as u32;
+        let fl = rc.dec_uint(ft).min(ft - 1);
+        // SAFETY: `(n, k)` is in the table, `fl < ft <= V(n, k)`, and AVX2+FMA verified.
+        unsafe {
+            if stride <= 1 {
+                cwrsi_unquant_avx2::<false>(x, n, k as usize, stride, fl, gain)
+            } else {
+                cwrsi_unquant_avx2::<true>(x, n, k as usize, stride, fl, gain)
+            }
+        }
+    } else {
+        let mut y_mu = [MaybeUninit::<i32>::uninit(); MAX_PVQ_N];
+        let y = decode_pulses_uninit(&mut y_mu[..n], n as u32, k as u32, rc);
+        let mask = extract_collapse_mask(y, n, stride);
+        alg_quant_resynth(y, x, n, gain);
+        mask
+    };
 
-    // This call checks that `x` holds `n` values. Without that check the
-    // vector kernel wrote the decoded band through a pointer, past the end
-    // of a shorter `x`.
-    alg_quant_resynth(y, x, n, gain);
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+    let mask = {
+        let mut y_mu = [MaybeUninit::<i32>::uninit(); MAX_PVQ_N];
+        let y = decode_pulses_uninit(&mut y_mu[..n], n as u32, k as u32, rc);
+        let mask = extract_collapse_mask(y, n, stride);
+        alg_quant_resynth(y, x, n, gain);
+        mask
+    };
 
-    exp_rotation(x, n, -1, stride, k, spread);
+    if let Some(cache) = rotations {
+        if let Some(factor_k) = rotation_factor_k(n, stride, k, spread) {
+            let (c, s) = cache.cos_sin(n, factor_k);
+            exp_rotation_with(x, n, -1, stride, c, s);
+        }
+    } else {
+        exp_rotation(x, n, -1, stride, k, spread);
+    }
 
     mask
 }

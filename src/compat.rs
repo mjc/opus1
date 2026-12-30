@@ -209,6 +209,27 @@ pub fn x86_has_avx2_fma() -> bool {
     cfg!(all(target_feature = "avx2", target_feature = "fma"))
 }
 
+/// Whether AVX-512F, VL, DQ, BW and FMA are all usable.
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+pub fn x86_has_avx512() -> bool {
+    std::arch::is_x86_feature_detected!("avx512f")
+        && std::arch::is_x86_feature_detected!("avx512vl")
+        && std::arch::is_x86_feature_detected!("avx512dq")
+        && std::arch::is_x86_feature_detected!("avx512bw")
+        && std::arch::is_x86_feature_detected!("fma")
+}
+#[cfg(not(all(feature = "std", target_arch = "x86_64")))]
+#[allow(dead_code)]
+pub fn x86_has_avx512() -> bool {
+    cfg!(all(
+        target_feature = "avx512f",
+        target_feature = "avx512vl",
+        target_feature = "avx512dq",
+        target_feature = "avx512bw",
+        target_feature = "fma"
+    ))
+}
+
 // ---------------------------------------------------------------------------
 // Float math (no_std needs libm for transcendentals / rounding)
 // ---------------------------------------------------------------------------

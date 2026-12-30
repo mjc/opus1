@@ -2,7 +2,7 @@ use crate::Error;
 use crate::analysis::{AnalysisInfo, LEAK_BANDS};
 use crate::bands::{
     SPREAD_NONE, SPREAD_NORMAL, compute_band_energies, haar1, log2amp,
-    normalise_bands, quant_all_bands, spreading_decision,
+    normalise_bands, quant_all_bands_dec_with, spreading_decision,
 };
 use crate::celt_lpc::{self, autocorr, celt_fir, celt_iir};
 use crate::mathops::{celt_exp2, celt_log2, mac, mac_f64};
@@ -9102,6 +9102,9 @@ pub struct CeltDecoder {
     w_x: FixedVec<f32, CELT_W_X_DEC>,
     w_collapse_masks: FixedVec<u32, CELT_NB_X_CH>,
     w_band_amp: FixedVec<f32, CELT_NB_X_CH>,
+    /// Cache of rotation angles for `alg_unquant_with`. It only saves time,
+    /// so a reset keeps it.
+    rotations: crate::pvq::RotationCache,
 }
 
 impl CeltDecoder {
@@ -9199,6 +9202,7 @@ impl CeltDecoder {
                 w_x = |p| FixedVec::write_from_value(p, 0.0, CELT_W_X_DEC),
                 w_collapse_masks = |p| FixedVec::write_from_value(p, 0, nb_x_ch),
                 w_band_amp = |p| FixedVec::write_from_value(p, 0.0, nb_x_ch),
+                rotations: crate::pvq::RotationCache::new(),
             });
         }
     }
@@ -9729,8 +9733,7 @@ impl CeltDecoder {
         self.w_band_amp[..nb_ebands * c].fill(0.0);
         let band_amp = &mut self.w_band_amp[..nb_ebands * c];
         log2amp(mode, nb_ebands, band_amp, &self.old_band_e, c);
-        quant_all_bands(
-            false,
+        quant_all_bands_dec_with(
             mode,
             start_band,
             end_band,
@@ -9749,9 +9752,9 @@ impl CeltDecoder {
             rc,
             lm as i32,
             coded_bands,
-            true,
             self.disable_inv,
             &mut self.rng,
+            &mut self.rotations,
         );
         let mut anti_collapse_on = false;
         if anti_collapse_rsv > 0 {
