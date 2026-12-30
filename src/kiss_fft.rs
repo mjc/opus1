@@ -801,6 +801,387 @@ fn fft_stages_avx(st: &KissFftState, fout: &mut [KissCpx]) {
     fft_stages_scalar::<Separate>(st, fout);
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,fma")]
+fn fft_stages_avx512(st: &KissFftState, fout: &mut [KissCpx]) {
+    let nfft = st.nfft;
+    if nfft <= KISS_MAX_N {
+        let mut re = [core::mem::MaybeUninit::<f32>::uninit(); KISS_MAX_N];
+        let mut im = [core::mem::MaybeUninit::<f32>::uninit(); KISS_MAX_N];
+        let re = &mut re[..nfft];
+        let im = &mut im[..nfft];
+        for ((r, i), c) in re.iter_mut().zip(im.iter_mut()).zip(&fout[..nfft]) {
+            r.write(c.r);
+            i.write(c.i);
+        }
+        // SAFETY: the loop above initialized all `nfft` entries of `re` and `im`.
+        let (re, im) = unsafe { (re.assume_init_mut(), im.assume_init_mut()) };
+        // SAFETY: AVX-512F/VL/DQ/BW + FMA are enabled on this function.
+        opus_fft_soa_avx512(st, re, im);
+        for ((c, &r), &i) in fout[..nfft].iter_mut().zip(re.iter()).zip(im.iter()) {
+            *c = KissCpx::new(r, i);
+        }
+    } else {
+        fft_stages_scalar::<Separate>(st, fout);
+    }
+}
+
+/// Runs `st` in-place on contiguous SoA buffers `re[..st.nfft]` and
+/// `im[..st.nfft]` using 16-wide AVX-512F+FMA for `m >= 16` stages and
+/// AVX2+FMA for smaller stages/tails.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,fma")]
+pub(crate) fn opus_fft_soa_avx512(st: &KissFftState, re: &mut [f32], im: &mut [f32]) {
+    let nfft = st.nfft;
+    assert!(re.len() >= nfft && im.len() >= nfft);
+    let re = &mut re[..nfft];
+    let im = &mut im[..nfft];
+    for s in &st.stages[..st.nstages] {
+        let m = s.m as usize;
+        let groups = s.groups as usize;
+        let tw = &st.stage_tw[s.tw as usize..s.tw as usize + s.tw_len()];
+        // SAFETY: AVX-512F/VL/DQ/BW + FMA are enabled; stage dimensions
+        // satisfy `groups * radix * m == nfft`.
+        unsafe {
+            match (s.radix, m) {
+                (2, 1) => x86_avx2::bfly2_m1(re, im, groups),
+                (2, _) => x86_avx2::bfly2_m4(re, im, groups),
+                (4, 1) => x86_avx2::bfly4_m1(re, im, groups),
+                (4, _) if m >= 16 => x86_avx512::bfly4(re, im, tw, m, groups),
+                (4, _) => x86_avx2::bfly4(re, im, tw, m, groups),
+                (3, _) if m >= 16 => x86_avx512::bfly3(re, im, tw, m, groups),
+                (3, _) => x86_avx2::bfly3(re, im, tw, m, groups),
+                (5, _) if m >= 16 => x86_avx512::bfly5(re, im, tw, m, groups),
+                (5, _) => x86_avx2::bfly5(re, im, tw, m, groups),
+                _ => {}
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod x86_avx512 {
+    use super::{EPI3_I, StreamTw, YA_I, YA_R, YB_I, YB_R};
+    use core::arch::x86_64::*;
+
+    #[target_feature(enable = "avx512f,fma")]
+    #[inline]
+    unsafe fn cmul16(ar: __m512, ai: __m512, br: __m512, bi: __m512) -> (__m512, __m512) {
+        (
+            _mm512_fnmadd_ps(ai, bi, _mm512_mul_ps(ar, br)),
+            _mm512_fmadd_ps(ar, bi, _mm512_mul_ps(ai, br)),
+        )
+    }
+
+    #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,fma")]
+    pub(super) unsafe fn bfly3(
+        re: &mut [f32],
+        im: &mut [f32],
+        tw: &[f32],
+        m: usize,
+        groups: usize,
+    ) {
+        let w1 = StreamTw::new(tw, m, 0);
+        let w2 = StreamTw::new(tw, m, 1);
+        let neg_half = _mm512_set1_ps(-0.5);
+        let epi = _mm512_set1_ps(EPI3_I);
+        let full = m / 16;
+        let rem = m % 16;
+        let rp = re.as_mut_ptr();
+        let ip = im.as_mut_ptr();
+        // SAFETY: caller guarantees `re`/`im` hold `groups * 3 * m` and `w1`/`w2` hold `m`.
+        unsafe {
+            for g in 0..groups {
+                let base = g * 3 * m;
+                let (f0r, f1r, f2r) = (rp.add(base), rp.add(base + m), rp.add(base + 2 * m));
+                let (f0i, f1i, f2i) = (ip.add(base), ip.add(base + m), ip.add(base + 2 * m));
+                for c in 0..full {
+                    let o = c * 16;
+                    let f0rv = _mm512_loadu_ps(f0r.add(o));
+                    let f0iv = _mm512_loadu_ps(f0i.add(o));
+                    let (s1r, s1i) = cmul16(
+                        _mm512_loadu_ps(f1r.add(o)),
+                        _mm512_loadu_ps(f1i.add(o)),
+                        _mm512_loadu_ps(w1.re.as_ptr().add(o)),
+                        _mm512_loadu_ps(w1.im.as_ptr().add(o)),
+                    );
+                    let (s2r, s2i) = cmul16(
+                        _mm512_loadu_ps(f2r.add(o)),
+                        _mm512_loadu_ps(f2i.add(o)),
+                        _mm512_loadu_ps(w2.re.as_ptr().add(o)),
+                        _mm512_loadu_ps(w2.im.as_ptr().add(o)),
+                    );
+                    let s3r = _mm512_add_ps(s1r, s2r);
+                    let s3i = _mm512_add_ps(s1i, s2i);
+                    let s0r = _mm512_sub_ps(s1r, s2r);
+                    let s0i = _mm512_sub_ps(s1i, s2i);
+                    let mr = _mm512_fmadd_ps(s3r, neg_half, f0rv);
+                    let mi = _mm512_fmadd_ps(s3i, neg_half, f0iv);
+                    let s0sr = _mm512_mul_ps(s0r, epi);
+                    let s0si = _mm512_mul_ps(s0i, epi);
+                    _mm512_storeu_ps(f0r.add(o), _mm512_add_ps(f0rv, s3r));
+                    _mm512_storeu_ps(f0i.add(o), _mm512_add_ps(f0iv, s3i));
+                    _mm512_storeu_ps(f1r.add(o), _mm512_sub_ps(mr, s0si));
+                    _mm512_storeu_ps(f1i.add(o), _mm512_add_ps(mi, s0sr));
+                    _mm512_storeu_ps(f2r.add(o), _mm512_add_ps(mr, s0si));
+                    _mm512_storeu_ps(f2i.add(o), _mm512_sub_ps(mi, s0sr));
+                }
+                for j in (full * 16)..(full * 16 + rem) {
+                    let s1r = *f1r.add(j) * w1.re[j] - *f1i.add(j) * w1.im[j];
+                    let s1i = *f1r.add(j) * w1.im[j] + *f1i.add(j) * w1.re[j];
+                    let s2r = *f2r.add(j) * w2.re[j] - *f2i.add(j) * w2.im[j];
+                    let s2i = *f2r.add(j) * w2.im[j] + *f2i.add(j) * w2.re[j];
+                    let s3r = s1r + s2r;
+                    let s3i = s1i + s2i;
+                    let s0r = s1r - s2r;
+                    let s0i = s1i - s2i;
+                    let mr = *f0r.add(j) - 0.5 * s3r;
+                    let mi = *f0i.add(j) - 0.5 * s3i;
+                    *f0r.add(j) += s3r;
+                    *f0i.add(j) += s3i;
+                    *f1r.add(j) = mr - s0i * EPI3_I;
+                    *f1i.add(j) = mi + s0r * EPI3_I;
+                    *f2r.add(j) = mr + s0i * EPI3_I;
+                    *f2i.add(j) = mi - s0r * EPI3_I;
+                }
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,fma")]
+    pub(super) unsafe fn bfly4(
+        re: &mut [f32],
+        im: &mut [f32],
+        tw: &[f32],
+        m: usize,
+        groups: usize,
+    ) {
+        let w1 = StreamTw::new(tw, m, 0);
+        let w2 = StreamTw::new(tw, m, 1);
+        let w3 = StreamTw::new(tw, m, 2);
+        let full = m / 16;
+        let rem = m % 16;
+        let rp = re.as_mut_ptr();
+        let ip = im.as_mut_ptr();
+        // SAFETY: caller guarantees `re`/`im` hold `groups * 4 * m` and `w1..w3` hold `m`.
+        unsafe {
+            for g in 0..groups {
+                let base = g * 4 * m;
+                let (f0r, f1r, f2r, f3r) = (
+                    rp.add(base),
+                    rp.add(base + m),
+                    rp.add(base + 2 * m),
+                    rp.add(base + 3 * m),
+                );
+                let (f0i, f1i, f2i, f3i) = (
+                    ip.add(base),
+                    ip.add(base + m),
+                    ip.add(base + 2 * m),
+                    ip.add(base + 3 * m),
+                );
+                for c in 0..full {
+                    let o = c * 16;
+                    let f0rv = _mm512_loadu_ps(f0r.add(o));
+                    let f0iv = _mm512_loadu_ps(f0i.add(o));
+                    let (s0r, s0i) = cmul16(
+                        _mm512_loadu_ps(f1r.add(o)),
+                        _mm512_loadu_ps(f1i.add(o)),
+                        _mm512_loadu_ps(w1.re.as_ptr().add(o)),
+                        _mm512_loadu_ps(w1.im.as_ptr().add(o)),
+                    );
+                    let (s1r, s1i) = cmul16(
+                        _mm512_loadu_ps(f2r.add(o)),
+                        _mm512_loadu_ps(f2i.add(o)),
+                        _mm512_loadu_ps(w2.re.as_ptr().add(o)),
+                        _mm512_loadu_ps(w2.im.as_ptr().add(o)),
+                    );
+                    let (s2r, s2i) = cmul16(
+                        _mm512_loadu_ps(f3r.add(o)),
+                        _mm512_loadu_ps(f3i.add(o)),
+                        _mm512_loadu_ps(w3.re.as_ptr().add(o)),
+                        _mm512_loadu_ps(w3.im.as_ptr().add(o)),
+                    );
+                    let s5r = _mm512_sub_ps(f0rv, s1r);
+                    let s5i = _mm512_sub_ps(f0iv, s1i);
+                    let sumr = _mm512_add_ps(f0rv, s1r);
+                    let sumi = _mm512_add_ps(f0iv, s1i);
+                    let s3r = _mm512_add_ps(s0r, s2r);
+                    let s3i = _mm512_add_ps(s0i, s2i);
+                    let s4r = _mm512_sub_ps(s0r, s2r);
+                    let s4i = _mm512_sub_ps(s0i, s2i);
+                    _mm512_storeu_ps(f0r.add(o), _mm512_add_ps(sumr, s3r));
+                    _mm512_storeu_ps(f0i.add(o), _mm512_add_ps(sumi, s3i));
+                    _mm512_storeu_ps(f2r.add(o), _mm512_sub_ps(sumr, s3r));
+                    _mm512_storeu_ps(f2i.add(o), _mm512_sub_ps(sumi, s3i));
+                    _mm512_storeu_ps(f1r.add(o), _mm512_add_ps(s5r, s4i));
+                    _mm512_storeu_ps(f1i.add(o), _mm512_sub_ps(s5i, s4r));
+                    _mm512_storeu_ps(f3r.add(o), _mm512_sub_ps(s5r, s4i));
+                    _mm512_storeu_ps(f3i.add(o), _mm512_add_ps(s5i, s4r));
+                }
+                for j in (full * 16)..(full * 16 + rem) {
+                    let s0r = *f1r.add(j) * w1.re[j] - *f1i.add(j) * w1.im[j];
+                    let s0i = *f1r.add(j) * w1.im[j] + *f1i.add(j) * w1.re[j];
+                    let s1r = *f2r.add(j) * w2.re[j] - *f2i.add(j) * w2.im[j];
+                    let s1i = *f2r.add(j) * w2.im[j] + *f2i.add(j) * w2.re[j];
+                    let s2r = *f3r.add(j) * w3.re[j] - *f3i.add(j) * w3.im[j];
+                    let s2i = *f3r.add(j) * w3.im[j] + *f3i.add(j) * w3.re[j];
+                    let s5r = *f0r.add(j) - s1r;
+                    let s5i = *f0i.add(j) - s1i;
+                    let sumr = *f0r.add(j) + s1r;
+                    let sumi = *f0i.add(j) + s1i;
+                    let s3r = s0r + s2r;
+                    let s3i = s0i + s2i;
+                    let s4r = s0r - s2r;
+                    let s4i = s0i - s2i;
+                    *f0r.add(j) = sumr + s3r;
+                    *f0i.add(j) = sumi + s3i;
+                    *f2r.add(j) = sumr - s3r;
+                    *f2i.add(j) = sumi - s3i;
+                    *f1r.add(j) = s5r + s4i;
+                    *f1i.add(j) = s5i - s4r;
+                    *f3r.add(j) = s5r - s4i;
+                    *f3i.add(j) = s5i + s4r;
+                }
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,fma")]
+    pub(super) unsafe fn bfly5(
+        re: &mut [f32],
+        im: &mut [f32],
+        tw: &[f32],
+        m: usize,
+        groups: usize,
+    ) {
+        let w1 = StreamTw::new(tw, m, 0);
+        let w2 = StreamTw::new(tw, m, 1);
+        let w3 = StreamTw::new(tw, m, 2);
+        let w4 = StreamTw::new(tw, m, 3);
+        let yar = _mm512_set1_ps(YA_R);
+        let yai = _mm512_set1_ps(YA_I);
+        let ybr = _mm512_set1_ps(YB_R);
+        let ybi = _mm512_set1_ps(YB_I);
+        let full = m / 16;
+        let rem = m % 16;
+        let rp = re.as_mut_ptr();
+        let ip = im.as_mut_ptr();
+        // SAFETY: caller guarantees `re`/`im` hold `groups * 5 * m` and `w1..w4` hold `m`.
+        unsafe {
+            for g in 0..groups {
+                let base = g * 5 * m;
+                let (f0r, f1r, f2r, f3r, f4r) = (
+                    rp.add(base),
+                    rp.add(base + m),
+                    rp.add(base + 2 * m),
+                    rp.add(base + 3 * m),
+                    rp.add(base + 4 * m),
+                );
+                let (f0i, f1i, f2i, f3i, f4i) = (
+                    ip.add(base),
+                    ip.add(base + m),
+                    ip.add(base + 2 * m),
+                    ip.add(base + 3 * m),
+                    ip.add(base + 4 * m),
+                );
+                for c in 0..full {
+                    let o = c * 16;
+                    let s0r = _mm512_loadu_ps(f0r.add(o));
+                    let s0i = _mm512_loadu_ps(f0i.add(o));
+                    let (s1r, s1i) = cmul16(
+                        _mm512_loadu_ps(f1r.add(o)),
+                        _mm512_loadu_ps(f1i.add(o)),
+                        _mm512_loadu_ps(w1.re.as_ptr().add(o)),
+                        _mm512_loadu_ps(w1.im.as_ptr().add(o)),
+                    );
+                    let (s2r, s2i) = cmul16(
+                        _mm512_loadu_ps(f2r.add(o)),
+                        _mm512_loadu_ps(f2i.add(o)),
+                        _mm512_loadu_ps(w2.re.as_ptr().add(o)),
+                        _mm512_loadu_ps(w2.im.as_ptr().add(o)),
+                    );
+                    let (s3r, s3i) = cmul16(
+                        _mm512_loadu_ps(f3r.add(o)),
+                        _mm512_loadu_ps(f3i.add(o)),
+                        _mm512_loadu_ps(w3.re.as_ptr().add(o)),
+                        _mm512_loadu_ps(w3.im.as_ptr().add(o)),
+                    );
+                    let (s4r, s4i) = cmul16(
+                        _mm512_loadu_ps(f4r.add(o)),
+                        _mm512_loadu_ps(f4i.add(o)),
+                        _mm512_loadu_ps(w4.re.as_ptr().add(o)),
+                        _mm512_loadu_ps(w4.im.as_ptr().add(o)),
+                    );
+                    let s7r = _mm512_add_ps(s1r, s4r);
+                    let s7i = _mm512_add_ps(s1i, s4i);
+                    let s10r = _mm512_sub_ps(s1r, s4r);
+                    let s10i = _mm512_sub_ps(s1i, s4i);
+                    let s8r = _mm512_add_ps(s2r, s3r);
+                    let s8i = _mm512_add_ps(s2i, s3i);
+                    let s9r = _mm512_sub_ps(s2r, s3r);
+                    let s9i = _mm512_sub_ps(s2i, s3i);
+                    _mm512_storeu_ps(f0r.add(o), _mm512_add_ps(s0r, _mm512_add_ps(s7r, s8r)));
+                    _mm512_storeu_ps(f0i.add(o), _mm512_add_ps(s0i, _mm512_add_ps(s7i, s8i)));
+                    let s5r = _mm512_fmadd_ps(s7r, yar, _mm512_fmadd_ps(s8r, ybr, s0r));
+                    let s5i = _mm512_fmadd_ps(s7i, yar, _mm512_fmadd_ps(s8i, ybr, s0i));
+                    let s6r = _mm512_fmadd_ps(s10i, yai, _mm512_mul_ps(s9i, ybi));
+                    let s6i = _mm512_fmadd_ps(s10r, yai, _mm512_mul_ps(s9r, ybi));
+                    _mm512_storeu_ps(f1r.add(o), _mm512_sub_ps(s5r, s6r));
+                    _mm512_storeu_ps(f1i.add(o), _mm512_add_ps(s5i, s6i));
+                    _mm512_storeu_ps(f4r.add(o), _mm512_add_ps(s5r, s6r));
+                    _mm512_storeu_ps(f4i.add(o), _mm512_sub_ps(s5i, s6i));
+                    let s11r = _mm512_fmadd_ps(s7r, ybr, _mm512_fmadd_ps(s8r, yar, s0r));
+                    let s11i = _mm512_fmadd_ps(s7i, ybr, _mm512_fmadd_ps(s8i, yar, s0i));
+                    let s12r = _mm512_fnmadd_ps(s10i, ybi, _mm512_mul_ps(s9i, yai));
+                    let s12i = _mm512_fnmadd_ps(s9r, yai, _mm512_mul_ps(s10r, ybi));
+                    _mm512_storeu_ps(f2r.add(o), _mm512_add_ps(s11r, s12r));
+                    _mm512_storeu_ps(f2i.add(o), _mm512_add_ps(s11i, s12i));
+                    _mm512_storeu_ps(f3r.add(o), _mm512_sub_ps(s11r, s12r));
+                    _mm512_storeu_ps(f3i.add(o), _mm512_sub_ps(s11i, s12i));
+                }
+                for j in (full * 16)..(full * 16 + rem) {
+                    let s0r = *f0r.add(j);
+                    let s0i = *f0i.add(j);
+                    let s1r = *f1r.add(j) * w1.re[j] - *f1i.add(j) * w1.im[j];
+                    let s1i = *f1r.add(j) * w1.im[j] + *f1i.add(j) * w1.re[j];
+                    let s2r = *f2r.add(j) * w2.re[j] - *f2i.add(j) * w2.im[j];
+                    let s2i = *f2r.add(j) * w2.im[j] + *f2i.add(j) * w2.re[j];
+                    let s3r = *f3r.add(j) * w3.re[j] - *f3i.add(j) * w3.im[j];
+                    let s3i = *f3r.add(j) * w3.im[j] + *f3i.add(j) * w3.re[j];
+                    let s4r = *f4r.add(j) * w4.re[j] - *f4i.add(j) * w4.im[j];
+                    let s4i = *f4r.add(j) * w4.im[j] + *f4i.add(j) * w4.re[j];
+                    let s7r = s1r + s4r;
+                    let s7i = s1i + s4i;
+                    let s10r = s1r - s4r;
+                    let s10i = s1i - s4i;
+                    let s8r = s2r + s3r;
+                    let s8i = s2i + s3i;
+                    let s9r = s2r - s3r;
+                    let s9i = s2i - s3i;
+                    *f0r.add(j) = s0r + (s7r + s8r);
+                    *f0i.add(j) = s0i + (s7i + s8i);
+                    let s5r = s0r + s7r * YA_R + s8r * YB_R;
+                    let s5i = s0i + s7i * YA_R + s8i * YB_R;
+                    let s6r = s10i * YA_I + s9i * YB_I;
+                    let s6i = s10r * YA_I + s9r * YB_I;
+                    *f1r.add(j) = s5r - s6r;
+                    *f1i.add(j) = s5i + s6i;
+                    *f4r.add(j) = s5r + s6r;
+                    *f4i.add(j) = s5i - s6i;
+                    let s11r = s0r + s7r * YB_R + s8r * YA_R;
+                    let s11i = s0i + s7i * YB_R + s8i * YA_R;
+                    let s12r = s9i * YA_I - s10i * YB_I;
+                    let s12i = s10r * YB_I - s9r * YA_I;
+                    *f2r.add(j) = s11r + s12r;
+                    *f2i.add(j) = s11i + s12i;
+                    *f3r.add(j) = s11r - s12r;
+                    *f3i.add(j) = s11i - s12i;
+                }
+            }
+        }
+    }
+}
+
 /// Runs `st` in-place on contiguous SoA buffers `re[..st.nfft]` and
 /// `im[..st.nfft]` using AVX2+FMA intrinsics.
 #[cfg(target_arch = "x86_64")]
@@ -2226,7 +2607,10 @@ pub fn opus_fft_impl(st: &KissFftState, fout: &mut [KissCpx]) {
     fft_stages_neon(st, fout);
     #[cfg(target_arch = "x86_64")]
     {
-        if crate::compat::x86_has_avx2_fma() {
+        if crate::compat::x86_has_avx512() {
+            // SAFETY: runtime probe verified AVX-512F/VL/DQ/BW + FMA.
+            unsafe { fft_stages_avx512(st, fout) }
+        } else if crate::compat::x86_has_avx2_fma() {
             // SAFETY: runtime probe verified AVX2 and FMA.
             unsafe { fft_stages_avx(st, fout) }
         } else {

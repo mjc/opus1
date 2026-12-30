@@ -3,7 +3,7 @@ use crate::kiss_fft::{
     opus_fft_impl_scalar,
 };
 #[cfg(target_arch = "x86_64")]
-use crate::kiss_fft::opus_fft_soa_avx2_fma;
+use crate::kiss_fft::{opus_fft_soa_avx2_fma, opus_fft_soa_avx512};
 use core::mem::MaybeUninit;
 
 #[cfg(not(feature = "std"))]
@@ -355,7 +355,10 @@ impl MdctLookup {
         backward_neon(&p, input, output, window, overlap, stride);
         #[cfg(target_arch = "x86_64")]
         {
-            if crate::compat::x86_has_avx2_fma() {
+            if crate::compat::x86_has_avx512() {
+                // SAFETY: runtime probe verified AVX-512F/VL/DQ/BW + FMA.
+                unsafe { backward_avx512(&p, input, output, window, overlap, stride) }
+            } else if crate::compat::x86_has_avx2_fma() {
                 // SAFETY: runtime probe verified AVX2 and FMA.
                 unsafe { backward_avx2_fma(&p, input, output, window, overlap, stride) }
             } else {
@@ -790,6 +793,156 @@ fn forward_avx(
     stride: usize,
 ) {
     forward_impl::<Separate>(p, input, output, window, overlap, stride, opus_fft_impl);
+}
+
+/// Inverse MDCT for x86-64 with AVX-512F/VL/DQ/BW + FMA.
+/// Uses single-instruction `_mm512_permutex2var_ps` for pre-rotate
+/// deinterleave+reverse and post-rotate interleave, `_mm512_permutexvar_ps`
+/// for 16-lane mirror reversals, and `opus_fft_soa_avx512`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,fma")]
+fn backward_avx512(
+    p: &Plan<'_>,
+    input: &[f32],
+    output: &mut [f32],
+    window: &[f32],
+    overlap: usize,
+    stride: usize,
+) {
+    use core::arch::x86_64::*;
+
+    let n4 = p.n4;
+    let n2 = p.n2;
+    let (t0, t1) = p.trig.split_at(n4);
+    let t1 = &t1[..n4];
+    let bitrev = &p.st.bitrev[..n4];
+
+    let mut re_buf = [MaybeUninit::<f32>::uninit(); MAX_N4];
+    let mut im_buf = [MaybeUninit::<f32>::uninit(); MAX_N4];
+    let re_ptr = re_buf.as_mut_ptr() as *mut f32;
+    let im_ptr = im_buf.as_mut_ptr() as *mut f32;
+
+    // SAFETY: AVX-512F/VL/DQ/BW + FMA enabled; `bitrev` is validated as a
+    // permutation of `0..n4`, and slice bounds are checked in `backward_plan`.
+    unsafe {
+        let even_idx = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
+        let odd_rev_idx = _mm512_setr_epi32(31, 29, 27, 25, 23, 21, 19, 17, 15, 13, 11, 9, 7, 5, 3, 1);
+        if stride == 1 {
+            let inp = input.as_ptr();
+            let t0p = t0.as_ptr();
+            let t1p = t1.as_ptr();
+            let brp = bitrev.as_ptr();
+            let n16 = n4 / 16;
+            let mut rt = [0.0f32; 16];
+            let mut it = [0.0f32; 16];
+            for c in 0..n16 {
+                let i = c * 16;
+                let l0 = _mm512_loadu_ps(inp.add(2 * i));
+                let l1 = _mm512_loadu_ps(inp.add(2 * i + 16));
+                let x1 = _mm512_permutex2var_ps(l0, even_idx, l1);
+                let base_hi = n2 - 2 * i - 32;
+                let h0 = _mm512_loadu_ps(inp.add(base_hi));
+                let h1 = _mm512_loadu_ps(inp.add(base_hi + 16));
+                let x2 = _mm512_permutex2var_ps(h0, odd_rev_idx, h1);
+                let a0 = _mm512_loadu_ps(t0p.add(i));
+                let a1 = _mm512_loadu_ps(t1p.add(i));
+                let rv = _mm512_fmsub_ps(x1, a0, _mm512_mul_ps(x2, a1));
+                let iv = _mm512_fmadd_ps(x2, a0, _mm512_mul_ps(x1, a1));
+                _mm512_storeu_ps(rt.as_mut_ptr(), rv);
+                _mm512_storeu_ps(it.as_mut_ptr(), iv);
+                for j in 0..16 {
+                    let rev = *brp.add(i + j) as usize;
+                    *re_ptr.add(rev) = rt[j];
+                    *im_ptr.add(rev) = it[j];
+                }
+            }
+            for i in (n16 * 16)..n4 {
+                let x1 = *inp.add(2 * i);
+                let x2 = *inp.add(n2 - 1 - 2 * i);
+                let a0 = *t0p.add(i);
+                let a1 = *t1p.add(i);
+                let rev = *brp.add(i) as usize;
+                *re_ptr.add(rev) = x1.mul_add(a0, -(x2 * a1));
+                *im_ptr.add(rev) = x2.mul_add(a0, x1 * a1);
+            }
+        } else {
+            for i in 0..n4 {
+                let x1 = input[2 * i * stride];
+                let x2 = input[stride * (n2 - 1 - 2 * i)];
+                let a0 = t0[i];
+                let a1 = t1[i];
+                let rev = bitrev[i] as usize;
+                *re_ptr.add(rev) = x1.mul_add(a0, -(x2 * a1));
+                *im_ptr.add(rev) = x2.mul_add(a0, x1 * a1);
+            }
+        }
+    }
+
+    // SAFETY: bit-reversal permutation initialized all `n4` entries.
+    let (re, im) = unsafe { (re_buf[..n4].assume_init_mut(), im_buf[..n4].assume_init_mut()) };
+    opus_fft_soa_avx512(p.st, re, im);
+
+    let overlap2 = overlap / 2;
+    let out = &mut output[overlap2..overlap2 + n2];
+    // SAFETY: AVX-512F/VL/DQ/BW + FMA enabled; all slices hold `n4` / `n2` / `overlap`.
+    unsafe {
+        let rev_idx = _mm512_setr_epi32(15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0);
+        let inter_lo = _mm512_setr_epi32(0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23);
+        let inter_hi = _mm512_setr_epi32(8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31);
+        let n16 = n4 / 16;
+        let rp = re.as_ptr();
+        let ip = im.as_ptr();
+        let t0p = t0.as_ptr();
+        let t1p = t1.as_ptr();
+        let op = out.as_mut_ptr();
+        for c in 0..n16 {
+            let lo_s = c * 16;
+            let hi_s = n4 - 16 * (c + 1);
+            let ar = _mm512_loadu_ps(rp.add(lo_s));
+            let ai = _mm512_loadu_ps(ip.add(lo_s));
+            let a0 = _mm512_loadu_ps(t0p.add(lo_s));
+            let a1 = _mm512_loadu_ps(t1p.add(lo_s));
+            let br = _mm512_permutexvar_ps(rev_idx, _mm512_loadu_ps(rp.add(hi_s)));
+            let bi = _mm512_permutexvar_ps(rev_idx, _mm512_loadu_ps(ip.add(hi_s)));
+            let b0 = _mm512_permutexvar_ps(rev_idx, _mm512_loadu_ps(t0p.add(hi_s)));
+            let b1 = _mm512_permutexvar_ps(rev_idx, _mm512_loadu_ps(t1p.add(hi_s)));
+            let even = _mm512_fmadd_ps(ai, a0, _mm512_mul_ps(ar, a1));
+            let odd = _mm512_fmsub_ps(bi, b1, _mm512_mul_ps(br, b0));
+            _mm512_storeu_ps(op.add(32 * c), _mm512_permutex2var_ps(even, inter_lo, odd));
+            _mm512_storeu_ps(op.add(32 * c + 16), _mm512_permutex2var_ps(even, inter_hi, odd));
+        }
+        for k in (16 * n16)..n4 {
+            let hi = n4 - 1 - k;
+            *op.add(2 * k) = (*ip.add(k)).mul_add(*t0p.add(k), *rp.add(k) * *t1p.add(k));
+            *op.add(2 * k + 1) = (*ip.add(hi)).mul_add(*t1p.add(hi), -(*rp.add(hi) * *t0p.add(hi)));
+        }
+
+        // TDAC with 16-lane AVX-512 reversal and FMA.
+        assert!(output.len() >= overlap && window.len() >= overlap);
+        let out_p = output.as_mut_ptr();
+        let win_p = window.as_ptr();
+        let t16 = overlap2 / 16;
+        for c in 0..t16 {
+            let f = c * 16;
+            let b = overlap - 16 * (c + 1);
+            let x2 = _mm512_loadu_ps(out_p.add(f));
+            let x1 = _mm512_permutexvar_ps(rev_idx, _mm512_loadu_ps(out_p.add(b)));
+            let w1 = _mm512_loadu_ps(win_p.add(f));
+            let w2 = _mm512_permutexvar_ps(rev_idx, _mm512_loadu_ps(win_p.add(b)));
+            let out_fwd = _mm512_fmsub_ps(x2, w2, _mm512_mul_ps(x1, w1));
+            let out_rev = _mm512_fmadd_ps(x2, w1, _mm512_mul_ps(x1, w2));
+            _mm512_storeu_ps(out_p.add(f), out_fwd);
+            _mm512_storeu_ps(out_p.add(b), _mm512_permutexvar_ps(rev_idx, out_rev));
+        }
+        for i in (16 * t16)..overlap2 {
+            let x1 = *out_p.add(overlap - 1 - i);
+            let x2 = *out_p.add(i);
+            let wp1 = *win_p.add(i);
+            let wp2 = *win_p.add(overlap - 1 - i);
+            *out_p.add(i) = x2.mul_add(wp2, -(x1 * wp1));
+            *out_p.add(overlap - 1 - i) = x2.mul_add(wp1, x1 * wp2);
+        }
+    }
 }
 
 /// Hand-written AVX2+FMA inverse MDCT keeping the FFT buffer in SoA

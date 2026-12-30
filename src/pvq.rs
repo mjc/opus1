@@ -2248,7 +2248,12 @@ fn exp_rotation1(x: &mut [f32], len: usize, stride: usize, c: f32, s: f32) {
             }
             // SAFETY: SSE2 is part of this target (see the `cfg`).
             #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-            if crate::compat::x86_has_avx2_fma() {
+            if stride >= 16 && crate::compat::x86_has_avx512() {
+                // SAFETY: runtime probe verified AVX-512F/VL/DQ/BW + FMA.
+                unsafe {
+                    exp_rotation1_avx512(x, len, stride, c, s);
+                }
+            } else if crate::compat::x86_has_avx2_fma() {
                 if stride >= 8 {
                     // SAFETY: runtime probe verified AVX2 and FMA.
                     unsafe {
@@ -2447,8 +2452,8 @@ fn exp_rotation1_neon(x: &mut [f32], len: usize, stride: usize, c: f32, s: f32) 
 /// `mac`), and so does this function, so the result is the same as that of
 /// `exp_rotation1_scalar`, bit for bit.
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-/// Closed-form 4-step unrolled recurrence for `stride == 1` using FMA.
-/// Breaks the 1-sample serial dependency chain to 1 FMA per 4 samples.
+/// Closed-form 8-step (with 4-step tail) unrolled recurrence for `stride == 1`
+/// using FMA. Breaks the 1-sample serial dependency chain to 1 FMA per 8 samples.
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 #[target_feature(enable = "avx2,fma")]
 fn exp_rotation1_carry1_fma(x: &mut [f32], len: usize, c: f32, s: f32) {
@@ -2459,13 +2464,58 @@ fn exp_rotation1_carry1_fma(x: &mut [f32], len: usize, c: f32, s: f32) {
     let ms = -s;
     let s2 = s * s;
     let s4 = s2 * s2;
+    let s8 = s4 * s4;
     let steps = len - 1;
     let x = core::cell::Cell::from_mut(x).as_slice_of_cells();
 
     // Forward sweep: u_{k+1} = s * u_k + c * v_k, y_k = c * u_k - s * v_k.
     let mut u = x[0].get();
-    let (lo4, lo_rest) = x[..steps].as_chunks::<4>();
-    let (hi4, hi_rest) = x[1..].as_chunks::<4>();
+    let (lo8, lo8_rest) = x[..steps].as_chunks::<8>();
+    let (hi8, hi8_rest) = x[1..].as_chunks::<8>();
+    for (lo, hi) in lo8.iter().zip(hi8.iter()) {
+        let v0 = hi[0].get();
+        let v1 = hi[1].get();
+        let v2 = hi[2].get();
+        let v3 = hi[3].get();
+        let v4 = hi[4].get();
+        let v5 = hi[5].get();
+        let v6 = hi[6].get();
+        let v7 = hi[7].get();
+        let t0 = c * v0;
+        let t1 = c * v1;
+        let t2 = c * v2;
+        let t3 = c * v3;
+        let t4 = c * v4;
+        let t5 = c * v5;
+        let t6 = c * v6;
+        let t7 = c * v7;
+        let p01 = s.mul_add(t0, t1);
+        let p23 = s.mul_add(t2, t3);
+        let p45 = s.mul_add(t4, t5);
+        let p67 = s.mul_add(t6, t7);
+        let p03 = s2.mul_add(p01, p23);
+        let p47 = s2.mul_add(p45, p67);
+        let p07 = s4.mul_add(p03, p47);
+        let u0 = u;
+        let u1 = s.mul_add(u0, t0);
+        let u2 = s2.mul_add(u0, p01);
+        let u3 = s.mul_add(u2, t2);
+        let u4 = s4.mul_add(u0, p03);
+        let u5 = s.mul_add(u4, t4);
+        let u6 = s2.mul_add(u4, p45);
+        let u7 = s.mul_add(u6, t6);
+        u = s8.mul_add(u0, p07);
+        lo[0].set(c.mul_add(u0, ms * v0));
+        lo[1].set(c.mul_add(u1, ms * v1));
+        lo[2].set(c.mul_add(u2, ms * v2));
+        lo[3].set(c.mul_add(u3, ms * v3));
+        lo[4].set(c.mul_add(u4, ms * v4));
+        lo[5].set(c.mul_add(u5, ms * v5));
+        lo[6].set(c.mul_add(u6, ms * v6));
+        lo[7].set(c.mul_add(u7, ms * v7));
+    }
+    let (lo4, lo_rest) = lo8_rest.as_chunks::<4>();
+    let (hi4, hi_rest) = hi8_rest.as_chunks::<4>();
     for (lo, hi) in lo4.iter().zip(hi4.iter()) {
         let v0 = hi[0].get();
         let v1 = hi[1].get();
@@ -2502,8 +2552,52 @@ fn exp_rotation1_carry1_fma(x: &mut [f32], len: usize, c: f32, s: f32) {
     }
     let steps = len - 2;
     let mut u = x[steps].get();
-    let (lo_rest, lo4) = x[..steps].as_rchunks::<4>();
-    let (hi_rest, hi4) = x[1..1 + steps].as_rchunks::<4>();
+    let (lo8_rest, lo8) = x[..steps].as_rchunks::<8>();
+    let (hi8_rest, hi8) = x[1..1 + steps].as_rchunks::<8>();
+    for (lo, hi) in lo8.iter().zip(hi8.iter()).rev() {
+        let v0 = lo[7].get();
+        let v1 = lo[6].get();
+        let v2 = lo[5].get();
+        let v3 = lo[4].get();
+        let v4 = lo[3].get();
+        let v5 = lo[2].get();
+        let v6 = lo[1].get();
+        let v7 = lo[0].get();
+        let t0 = c * v0;
+        let t1 = c * v1;
+        let t2 = c * v2;
+        let t3 = c * v3;
+        let t4 = c * v4;
+        let t5 = c * v5;
+        let t6 = c * v6;
+        let t7 = c * v7;
+        let p01 = ms.mul_add(t0, t1);
+        let p23 = ms.mul_add(t2, t3);
+        let p45 = ms.mul_add(t4, t5);
+        let p67 = ms.mul_add(t6, t7);
+        let p03 = s2.mul_add(p01, p23);
+        let p47 = s2.mul_add(p45, p67);
+        let p07 = s4.mul_add(p03, p47);
+        let u0 = u;
+        let u1 = ms.mul_add(u0, t0);
+        let u2 = s2.mul_add(u0, p01);
+        let u3 = ms.mul_add(u2, t2);
+        let u4 = s4.mul_add(u0, p03);
+        let u5 = ms.mul_add(u4, t4);
+        let u6 = s2.mul_add(u4, p45);
+        let u7 = ms.mul_add(u6, t6);
+        u = s8.mul_add(u0, p07);
+        hi[7].set(c.mul_add(u0, s * v0));
+        hi[6].set(c.mul_add(u1, s * v1));
+        hi[5].set(c.mul_add(u2, s * v2));
+        hi[4].set(c.mul_add(u3, s * v3));
+        hi[3].set(c.mul_add(u4, s * v4));
+        hi[2].set(c.mul_add(u5, s * v5));
+        hi[1].set(c.mul_add(u6, s * v6));
+        hi[0].set(c.mul_add(u7, s * v7));
+    }
+    let (lo_rest, lo4) = lo8_rest.as_rchunks::<4>();
+    let (hi_rest, hi4) = hi8_rest.as_rchunks::<4>();
     for (lo, hi) in lo4.iter().zip(hi4.iter()).rev() {
         let v0 = lo[3].get();
         let v1 = lo[2].get();
@@ -2532,6 +2626,63 @@ fn exp_rotation1_carry1_fma(x: &mut [f32], len: usize, c: f32, s: f32) {
         let (y1, y2) = rotate_pair(lo.get(), hi.get(), c, s);
         hi.set(y2);
         lo.set(y1);
+    }
+}
+
+/// `exp_rotation1` for x86-64 with AVX-512F+FMA, sixteen elements per pass (`stride >= 16`).
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[target_feature(enable = "avx512f,avx512vl,avx512dq,avx512bw,fma")]
+fn exp_rotation1_avx512(x: &mut [f32], len: usize, stride: usize, c: f32, s: f32) {
+    use core::arch::x86_64::*;
+
+    debug_assert!(stride >= 16);
+    let x = &mut x[..len];
+    if len <= stride {
+        return;
+    }
+    let (vc, vs, vms) = (_mm512_set1_ps(c), _mm512_set1_ps(s), _mm512_set1_ps(-s));
+    let x = core::cell::Cell::from_mut(x).as_slice_of_cells();
+
+    let steps = len - stride;
+    let (lo, lo_rest) = x[..steps].as_chunks::<16>();
+    let (hi, hi_rest) = x[stride..].as_chunks::<16>();
+    // SAFETY: AVX-512F+FMA enabled; chunks have exact length 16.
+    unsafe {
+        for (lo, hi) in lo.iter().zip(hi) {
+            let vx1 = _mm512_loadu_ps(lo.as_ptr() as *const f32);
+            let vx2 = _mm512_loadu_ps(hi.as_ptr() as *const f32);
+            let vy1 = _mm512_fmadd_ps(vc, vx1, _mm512_mul_ps(vms, vx2));
+            let vy2 = _mm512_fmadd_ps(vc, vx2, _mm512_mul_ps(vs, vx1));
+            _mm512_storeu_ps(lo.as_ptr() as *mut f32, vy1);
+            _mm512_storeu_ps(hi.as_ptr() as *mut f32, vy2);
+        }
+    }
+    for (lo, hi) in lo_rest.iter().zip(hi_rest) {
+        let (y1, y2) = rotate_pair(lo.get(), hi.get(), c, s);
+        lo.set(y1);
+        hi.set(y2);
+    }
+
+    if steps < stride {
+        return;
+    }
+    let (lo_rest, lo) = x[..steps - stride].as_rchunks::<16>();
+    let (hi_rest, hi) = x[stride..steps].as_rchunks::<16>();
+    // SAFETY: AVX-512F+FMA enabled; chunks have exact length 16.
+    unsafe {
+        for (lo, hi) in lo.iter().rev().zip(hi.iter().rev()) {
+            let vx1 = _mm512_loadu_ps(lo.as_ptr() as *const f32);
+            let vx2 = _mm512_loadu_ps(hi.as_ptr() as *const f32);
+            let vy2 = _mm512_fmadd_ps(vc, vx2, _mm512_mul_ps(vs, vx1));
+            let vy1 = _mm512_fmadd_ps(vc, vx1, _mm512_mul_ps(vms, vx2));
+            _mm512_storeu_ps(hi.as_ptr() as *mut f32, vy2);
+            _mm512_storeu_ps(lo.as_ptr() as *mut f32, vy1);
+        }
+    }
+    for (lo, hi) in lo_rest.iter().zip(hi_rest).rev() {
+        let (y1, y2) = rotate_pair(lo.get(), hi.get(), c, s);
+        lo.set(y1);
+        hi.set(y2);
     }
 }
 
@@ -2593,6 +2744,8 @@ fn exp_rotation1_avx2(x: &mut [f32], len: usize, stride: usize, c: f32, s: f32) 
 }
 
 /// `exp_rotation1` for x86-64 with FMA, four elements per pass (`stride` in 4..8).
+/// For `stride == 4`, keeps the carried vector in a register across iterations
+/// to eliminate store-to-load forwarding stalls between adjacent chunks.
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 #[target_feature(enable = "avx2,fma")]
 fn exp_rotation1_sse_fma(x: &mut [f32], len: usize, stride: usize, c: f32, s: f32) {
@@ -2607,6 +2760,60 @@ fn exp_rotation1_sse_fma(x: &mut [f32], len: usize, stride: usize, c: f32, s: f3
     let x = core::cell::Cell::from_mut(x).as_slice_of_cells();
 
     let steps = len - stride;
+    if stride == 4 {
+        let (lo, lo_rest) = x[..steps].as_chunks::<4>();
+        let (hi, hi_rest) = x[4..].as_chunks::<4>();
+        // SAFETY: AVX2 and FMA are enabled; chunks have exact length 4.
+        unsafe {
+            if let Some((first_lo, _)) = lo.split_first() {
+                let mut vx1 = _mm_loadu_ps(first_lo.as_ptr() as *const f32);
+                let mut last_hi: *mut f32 = core::ptr::null_mut();
+                for (lo, hi) in lo.iter().zip(hi) {
+                    let vx2 = _mm_loadu_ps(hi.as_ptr() as *const f32);
+                    let vy1 = _mm_fmadd_ps(vc, vx1, _mm_mul_ps(vms, vx2));
+                    let vy2 = _mm_fmadd_ps(vc, vx2, _mm_mul_ps(vs, vx1));
+                    _mm_storeu_ps(lo.as_ptr() as *mut f32, vy1);
+                    last_hi = hi.as_ptr() as *mut f32;
+                    vx1 = vy2;
+                }
+                _mm_storeu_ps(last_hi, vx1);
+            }
+        }
+        for (lo, hi) in lo_rest.iter().zip(hi_rest) {
+            let (y1, y2) = rotate_pair(lo.get(), hi.get(), c, s);
+            lo.set(y1);
+            hi.set(y2);
+        }
+
+        if steps < 4 {
+            return;
+        }
+        let (lo_rest, lo) = x[..steps - 4].as_rchunks::<4>();
+        let (hi_rest, hi) = x[4..steps].as_rchunks::<4>();
+        // SAFETY: AVX2 and FMA are enabled; chunks have exact length 4.
+        unsafe {
+            if let Some((last_hi_c, _)) = hi.split_last() {
+                let mut vx2 = _mm_loadu_ps(last_hi_c.as_ptr() as *const f32);
+                let mut last_lo: *mut f32 = core::ptr::null_mut();
+                for (lo, hi) in lo.iter().rev().zip(hi.iter().rev()) {
+                    let vx1 = _mm_loadu_ps(lo.as_ptr() as *const f32);
+                    let vy2 = _mm_fmadd_ps(vc, vx2, _mm_mul_ps(vs, vx1));
+                    let vy1 = _mm_fmadd_ps(vc, vx1, _mm_mul_ps(vms, vx2));
+                    _mm_storeu_ps(hi.as_ptr() as *mut f32, vy2);
+                    last_lo = lo.as_ptr() as *mut f32;
+                    vx2 = vy1;
+                }
+                _mm_storeu_ps(last_lo, vx2);
+            }
+        }
+        for (lo, hi) in lo_rest.iter().zip(hi_rest).rev() {
+            let (y1, y2) = rotate_pair(lo.get(), hi.get(), c, s);
+            lo.set(y1);
+            hi.set(y2);
+        }
+        return;
+    }
+
     let (lo, lo_rest) = x[..steps].as_chunks::<4>();
     let (hi, hi_rest) = x[stride..].as_chunks::<4>();
     // SAFETY: AVX2 and FMA are enabled; chunks have exact length 4.
@@ -3476,25 +3683,134 @@ pub(crate) fn alg_quant_with(
 /// # Safety
 /// `pvq_table_covers(n as u32, k as u32)` must hold, `n >= 2`, `k >= 1`,
 /// `i < V(n, k)`, and `x.len() >= n`. AVX2 and FMA must be available.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+const PVQ_HALF_V_ROW: [u16; 14] = [0, 0, 177, 354, 531, 708, 805, 860, 898, 927, 952, 972, 991, 1008];
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+const PVQ_HALF_V: [u32; 1023] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9,
+    10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
+    20, 21, 22, 23, 24, 25, 26, 27, 28, 29,
+    30, 31, 32, 33, 34, 35, 36, 37, 38, 39,
+    40, 41, 42, 43, 44, 45, 46, 47, 48, 49,
+    50, 51, 52, 53, 54, 55, 56, 57, 58, 59,
+    60, 61, 62, 63, 64, 65, 66, 67, 68, 69,
+    70, 71, 72, 73, 74, 75, 76, 77, 78, 79,
+    80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
+    90, 91, 92, 93, 94, 95, 96, 97, 98, 99,
+    100, 101, 102, 103, 104, 105, 106, 107, 108, 109,
+    110, 111, 112, 113, 114, 115, 116, 117, 118, 119,
+    120, 121, 122, 123, 124, 125, 126, 127, 128, 129,
+    130, 131, 132, 133, 134, 135, 136, 137, 138, 139,
+    140, 141, 142, 143, 144, 145, 146, 147, 148, 149,
+    150, 151, 152, 153, 154, 155, 156, 157, 158, 159,
+    160, 161, 162, 163, 164, 165, 166, 167, 168, 169,
+    170, 171, 172, 173, 174, 175, 176, 0, 1, 4,
+    9, 16, 25, 36, 49, 64, 81, 100, 121, 144,
+    169, 196, 225, 256, 289, 324, 361, 400, 441, 484,
+    529, 576, 625, 676, 729, 784, 841, 900, 961, 1024,
+    1089, 1156, 1225, 1296, 1369, 1444, 1521, 1600, 1681, 1764,
+    1849, 1936, 2025, 2116, 2209, 2304, 2401, 2500, 2601, 2704,
+    2809, 2916, 3025, 3136, 3249, 3364, 3481, 3600, 3721, 3844,
+    3969, 4096, 4225, 4356, 4489, 4624, 4761, 4900, 5041, 5184,
+    5329, 5476, 5625, 5776, 5929, 6084, 6241, 6400, 6561, 6724,
+    6889, 7056, 7225, 7396, 7569, 7744, 7921, 8100, 8281, 8464,
+    8649, 8836, 9025, 9216, 9409, 9604, 9801, 10000, 10201, 10404,
+    10609, 10816, 11025, 11236, 11449, 11664, 11881, 12100, 12321, 12544,
+    12769, 12996, 13225, 13456, 13689, 13924, 14161, 14400, 14641, 14884,
+    15129, 15376, 15625, 15876, 16129, 16384, 16641, 16900, 17161, 17424,
+    17689, 17956, 18225, 18496, 18769, 19044, 19321, 19600, 19881, 20164,
+    20449, 20736, 21025, 21316, 21609, 21904, 22201, 22500, 22801, 23104,
+    23409, 23716, 24025, 24336, 24649, 24964, 25281, 25600, 25921, 26244,
+    26569, 26896, 27225, 27556, 27889, 28224, 28561, 28900, 29241, 29584,
+    29929, 30276, 30625, 30976, 0, 1, 6, 19, 44, 85,
+    146, 231, 344, 489, 670, 891, 1156, 1469, 1834, 2255,
+    2736, 3281, 3894, 4579, 5340, 6181, 7106, 8119, 9224, 10425,
+    11726, 13131, 14644, 16269, 18010, 19871, 21856, 23969, 26214, 28595,
+    31116, 33781, 36594, 39559, 42680, 45961, 49406, 53019, 56804, 60765,
+    64906, 69231, 73744, 78449, 83350, 88451, 93756, 99269, 104994, 110935,
+    117096, 123481, 130094, 136939, 144020, 151341, 158906, 166719, 174784, 183105,
+    191686, 200531, 209644, 219029, 228690, 238631, 248856, 259369, 270174, 281275,
+    292676, 304381, 316394, 328719, 341360, 354321, 367606, 381219, 395164, 409445,
+    424066, 439031, 454344, 470009, 486030, 502411, 519156, 536269, 553754, 571615,
+    589856, 608481, 627494, 646899, 666700, 686901, 707506, 728519, 749944, 771785,
+    794046, 816731, 839844, 863389, 887370, 911791, 936656, 961969, 987734, 1013955,
+    1040636, 1067781, 1095394, 1123479, 1152040, 1181081, 1210606, 1240619, 1271124, 1302125,
+    1333626, 1365631, 1398144, 1431169, 1464710, 1498771, 1533356, 1568469, 1604114, 1640295,
+    1677016, 1714281, 1752094, 1790459, 1829380, 1868861, 1908906, 1949519, 1990704, 2032465,
+    2074806, 2117731, 2161244, 2205349, 2250050, 2295351, 2341256, 2387769, 2434894, 2482635,
+    2530996, 2579981, 2629594, 2679839, 2730720, 2782241, 2834406, 2887219, 2940684, 2994805,
+    3049586, 3105031, 3161144, 3217929, 3275390, 3333531, 3392356, 3451869, 3512074, 3572975,
+    3634576, 0, 1, 8, 33, 96, 225, 456, 833, 1408,
+    2241, 3400, 4961, 7008, 9633, 12936, 17025, 22016, 28033, 35208,
+    43681, 53600, 65121, 78408, 93633, 110976, 130625, 152776, 177633, 205408,
+    236321, 270600, 308481, 350208, 396033, 446216, 501025, 560736, 625633, 696008,
+    772161, 854400, 943041, 1038408, 1140833, 1250656, 1368225, 1493896, 1628033, 1771008,
+    1923201, 2085000, 2256801, 2439008, 2632033, 2836296, 3052225, 3280256, 3520833, 3774408,
+    4041441, 4322400, 4617761, 4928008, 5253633, 5595136, 5953025, 6327816, 6720033, 7130208,
+    7558881, 8006600, 8473921, 8961408, 9469633, 9999176, 10550625, 11124576, 11721633, 12342408,
+    12987521, 13657600, 14353281, 15075208, 15824033, 16600416, 17405025, 18238536, 19101633, 19995008,
+    20919361, 21875400, 22863841, 23885408, 24940833, 26030856, 27156225, 28317696, 29516033, 30752008,
+    32026401, 33340000, 34693601, 36088008, 37524033, 39002496, 40524225, 42090056, 43700833, 45357408,
+    47060641, 48811400, 50610561, 52459008, 54357633, 56307336, 58309025, 60363616, 62472033, 64635208,
+    66854081, 69129600, 71462721, 73854408, 76305633, 78817376, 81390625, 84026376, 86725633, 89489408,
+    92318721, 95214600, 98178081, 101210208, 104312033, 107484616, 110729025, 114046336, 117437633, 120904008,
+    124446561, 128066400, 131764641, 135542408, 139400833, 143341056, 147364225, 151471496, 155664033, 159943008,
+    164309601, 168765000, 173310401, 177947008, 182676033, 187498696, 192416225, 197429856, 202540833, 207750408,
+    213059841, 218470400, 223983361, 229600008, 235321633, 241149536, 247085025, 253129416, 259284033, 265550208,
+    271929281, 278422600, 285031521, 291757408, 298601633, 305565576, 312650625, 319858176, 0, 1,
+    10, 51, 180, 501, 1182, 2471, 4712, 8361, 14002, 22363,
+    34332, 50973, 73542, 103503, 142544, 192593, 255834, 334723, 432004, 550725,
+    694254, 866295, 1070904, 1312505, 1595906, 1926315, 2309356, 2751085, 3258006, 3837087,
+    4495776, 5242017, 6084266, 7031507, 8093268, 9279637, 10601278, 12069447, 13696008, 15493449,
+    17474898, 19654139, 22045628, 24664509, 27526630, 30648559, 34047600, 37741809, 41750010, 46091811,
+    50787620, 55858661, 61326990, 67215511, 73547992, 80349081, 87644322, 95460171, 103824012, 112764173,
+    122309942, 132491583, 143340352, 154888513, 167169354, 180217203, 194067444, 208756533, 224322014, 240802535,
+    258237864, 276668905, 296137714, 316687515, 338362716, 361208925, 385272966, 410602895, 437248016, 465258897,
+    494687386, 525586627, 558011076, 592016517, 627660078, 665000247, 704096888, 745011257, 787806018, 832545259,
+    879294508, 928120749, 979092438, 1032279519, 1087753440, 0, 1, 12, 73, 304,
+    985, 2668, 6321, 13504, 26577, 48940, 85305, 142000, 227305, 351820,
+    528865, 774912, 1110049, 1558476, 2149033, 2915760, 3898489, 5143468, 6704017, 8641216,
+    11024625, 13933036, 17455257, 21690928, 26751369, 32760460, 39855553, 48188416, 57926209, 69252492,
+    82368265, 97493040, 114865945, 134746860, 157417585, 183183040, 212372497, 245340844, 282469881, 324169648,
+    370879785, 423070924, 481246113, 545942272, 617731681, 697223500, 785065321, 881944752, 988591033, 1105776684,
+    0, 1, 14, 99, 476, 1765, 5418, 14407, 34232, 74313,
+    149830, 284075, 511380, 880685, 1459810, 2340495, 3644272, 5529233, 8197758, 11905267,
+    16970060, 23784309, 32826266, 44673751, 60018984, 79684825, 104642486, 136030779, 175176964, 223619261,
+    283131090, 355747103, 443791072, 549905697, 677084398, 828705155, 1008566460, 1220925445, 0, 1,
+    16, 129, 704, 2945, 10128, 29953, 78592, 187137, 411280, 845185,
+    1640640, 3032705, 5373200, 9173505, 15158272, 24331777, 38058768, 58161793, 87037120, 127791489,
+    184402064, 261902081, 366594816, 506298625, 690625936, 931299201, 1242506944, 0, 1, 18,
+    163, 996, 4645, 17718, 57799, 166344, 432073, 1030490, 2286955, 4772780,
+    9446125, 17852030, 32398735, 56730512, 96220561, 158611106, 254831667, 400030580, 614859189, 927052742,
+    1373356887, 2001853784, 0, 1, 20, 201, 1360, 7001, 29364, 104881,
+    329024, 927441, 2390004, 5707449, 12767184, 26986089, 54284244, 104535009, 193664256, 346615329,
+    601446996, 1014889769, 0, 1, 22, 243, 1804, 10165, 46530, 180775,
+    614680, 1871145, 5188590, 13286043, 31760676, 71513949, 152784282, 311603535, 609802800, 1150082385,
+    2098144710, 0, 1, 24, 289, 2336, 14305, 71000, 298305, 1093760,
+    3579585, 10639320, 29113953, 74160672, 177435297, 401733528, 866121345, 1787527680, 0, 1,
+    26, 339, 2964, 19605, 104910, 474215, 1866280, 6539625, 20758530, 60511803,
+    163786428, 415382397, 994551222,
+];
+
 /// Exact `1.0 / (1e-15f32 + n as f32).sqrt()` for `0..=64` (replaces `vsqrtss`+`vdivss`).
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 const INV_SQRT_U32: [f32; 65] = [
-    f32::from_bits(0x4bf1433c), f32::from_bits(0x3f800000), f32::from_bits(0x3f3504f3), f32::from_bits(0x3f13cd3a),
-    f32::from_bits(0x3f000000), f32::from_bits(0x3ee4f92e), f32::from_bits(0x3ed105ec), f32::from_bits(0x3ec1848f),
+    f32::from_bits(0x4bf1433d), f32::from_bits(0x3f800000), f32::from_bits(0x3f3504f3), f32::from_bits(0x3f13cd3a),
+    f32::from_bits(0x3f000000), f32::from_bits(0x3ee4f92e), f32::from_bits(0x3ed105eb), f32::from_bits(0x3ec18490),
     f32::from_bits(0x3eb504f3), f32::from_bits(0x3eaaaaab), f32::from_bits(0x3ea1e89b), f32::from_bits(0x3e9a5fb2),
     f32::from_bits(0x3e93cd3a), f32::from_bits(0x3e8e00d5), f32::from_bits(0x3e88d677), f32::from_bits(0x3e8432a5),
-    f32::from_bits(0x3e800000), f32::from_bits(0x3e785b42), f32::from_bits(0x3e715bef), f32::from_bits(0x3e6aebf5),
-    f32::from_bits(0x3e64f92e), f32::from_bits(0x3e5f7483), f32::from_bits(0x3e5a514a), f32::from_bits(0x3e5584cd),
-    f32::from_bits(0x3e5105ec), f32::from_bits(0x3e4ccccd), f32::from_bits(0x3e48d2ab), f32::from_bits(0x3e4511a3),
-    f32::from_bits(0x3e41848f), f32::from_bits(0x3e3e26eb), f32::from_bits(0x3e3af4ba), f32::from_bits(0x3e37ea74),
-    f32::from_bits(0x3e3504f3), f32::from_bits(0x3e32416a), f32::from_bits(0x3e2f9d53), f32::from_bits(0x3e2d166c),
-    f32::from_bits(0x3e2aaaab), f32::from_bits(0x3e285835), f32::from_bits(0x3e261d5f), f32::from_bits(0x3e23f8a2),
+    f32::from_bits(0x3e800000), f32::from_bits(0x3e785b43), f32::from_bits(0x3e715bf0), f32::from_bits(0x3e6aebf5),
+    f32::from_bits(0x3e64f92e), f32::from_bits(0x3e5f7482), f32::from_bits(0x3e5a514a), f32::from_bits(0x3e5584cd),
+    f32::from_bits(0x3e5105eb), f32::from_bits(0x3e4ccccd), f32::from_bits(0x3e48d2ab), f32::from_bits(0x3e4511a3),
+    f32::from_bits(0x3e418490), f32::from_bits(0x3e3e26eb), f32::from_bits(0x3e3af4ba), f32::from_bits(0x3e37ea74),
+    f32::from_bits(0x3e3504f3), f32::from_bits(0x3e32416a), f32::from_bits(0x3e2f9d54), f32::from_bits(0x3e2d166c),
+    f32::from_bits(0x3e2aaaab), f32::from_bits(0x3e285835), f32::from_bits(0x3e261d5f), f32::from_bits(0x3e23f8a3),
     f32::from_bits(0x3e21e89b), f32::from_bits(0x3e1fec04), f32::from_bits(0x3e1e01b3), f32::from_bits(0x3e1c2896),
     f32::from_bits(0x3e1a5fb2), f32::from_bits(0x3e18a61f), f32::from_bits(0x3e16fb06), f32::from_bits(0x3e155da2),
     f32::from_bits(0x3e13cd3a), f32::from_bits(0x3e124925), f32::from_bits(0x3e10d0c3), f32::from_bits(0x3e0f6381),
-    f32::from_bits(0x3e0e00d5), f32::from_bits(0x3e0ca83f), f32::from_bits(0x3e0b5948), f32::from_bits(0x3e0a137d),
-    f32::from_bits(0x3e08d677), f32::from_bits(0x3e07a1d2), f32::from_bits(0x3e067532), f32::from_bits(0x3e05503e),
-    f32::from_bits(0x3e0432a5), f32::from_bits(0x3e031c1a), f32::from_bits(0x3e020c52), f32::from_bits(0x3e01030a),
+    f32::from_bits(0x3e0e00d5), f32::from_bits(0x3e0ca83f), f32::from_bits(0x3e0b5948), f32::from_bits(0x3e0a137e),
+    f32::from_bits(0x3e08d677), f32::from_bits(0x3e07a1d2), f32::from_bits(0x3e067531), f32::from_bits(0x3e05503e),
+    f32::from_bits(0x3e0432a5), f32::from_bits(0x3e031c19), f32::from_bits(0x3e020c52), f32::from_bits(0x3e01030a),
     f32::from_bits(0x3e000000),
 ];
 
@@ -3504,21 +3820,36 @@ const INV_SQRT_U32: [f32; 65] = [
 unsafe fn zero_f32_avx2(ptr: *mut f32, len: usize) {
     use core::arch::x86_64::*;
     let z = _mm256_setzero_ps();
-    let mut t = 0usize;
-    while t + 8 <= len {
-        // SAFETY: caller ensures `ptr` is valid for `len` floats.
-        unsafe { _mm256_storeu_ps(ptr.add(t), z) };
-        t += 8;
-    }
-    if t + 4 <= len {
-        // SAFETY: `t + 4 <= len`.
-        unsafe { _mm_storeu_ps(ptr.add(t), _mm256_castps256_ps128(z)) };
-        t += 4;
-    }
-    while t < len {
-        // SAFETY: `t < len`.
-        unsafe { *ptr.add(t) = 0.0 };
-        t += 1;
+    // SAFETY: caller ensures `ptr` is valid for `len` floats.
+    // Overlapping fixed-width stores avoid tail loops and glibc `memset` calls.
+    unsafe {
+        if len >= 8 {
+            if len <= 16 {
+                _mm256_storeu_ps(ptr, z);
+                _mm256_storeu_ps(ptr.add(len - 8), z);
+            } else if len <= 32 {
+                _mm256_storeu_ps(ptr, z);
+                _mm256_storeu_ps(ptr.add(8), z);
+                _mm256_storeu_ps(ptr.add(len - 16), z);
+                _mm256_storeu_ps(ptr.add(len - 8), z);
+            } else {
+                let mut t = 0usize;
+                while t + 8 < len {
+                    _mm256_storeu_ps(ptr.add(t), z);
+                    t += 8;
+                }
+                _mm256_storeu_ps(ptr.add(len - 8), z);
+            }
+        } else if len >= 4 {
+            let z128 = _mm256_castps256_ps128(z);
+            _mm_storeu_ps(ptr, z128);
+            _mm_storeu_ps(ptr.add(len - 4), z128);
+        } else if len >= 2 {
+            (ptr as *mut u64).write_unaligned(0);
+            (ptr.add(len - 2) as *mut u64).write_unaligned(0);
+        } else if len == 1 {
+            *ptr = 0.0;
+        }
     }
 }
 
@@ -3533,8 +3864,27 @@ fn inv_sqrt_u32(ryy: u32) -> f32 {
 }
 
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-#[target_feature(enable = "avx2,fma")]
+#[target_feature(enable = "avx2,fma,popcnt")]
 unsafe fn cwrsi_unquant_avx2<const TRACK_MASK: bool>(
+    x: &mut [f32],
+    n: usize,
+    k: usize,
+    b: usize,
+    i: u32,
+    gain: f32,
+) -> u32 {
+    if k <= 13 {
+        // SAFETY: caller guarantees `pvq_table_covers(n, k)` and AVX2+FMA+POPCNT.
+        unsafe { cwrsi_unquant_avx2_impl::<TRACK_MASK, true>(x, n, k, b, i, gain) }
+    } else {
+        // SAFETY: caller guarantees `pvq_table_covers(n, k)` and AVX2+FMA+POPCNT.
+        unsafe { cwrsi_unquant_avx2_impl::<TRACK_MASK, false>(x, n, k, b, i, gain) }
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[target_feature(enable = "avx2,fma,popcnt")]
+unsafe fn cwrsi_unquant_avx2_impl<const TRACK_MASK: bool, const SPARSE: bool>(
     x: &mut [f32],
     mut n: usize,
     mut k: usize,
@@ -3545,15 +3895,24 @@ unsafe fn cwrsi_unquant_avx2<const TRACK_MASK: bool>(
     use core::arch::x86_64::*;
 
     assert!(x.len() >= n && n >= 2 && k >= 1);
+    debug_assert!(n <= MAX_PVQ_N);
+    debug_assert!(!SPARSE || k <= 13);
     let total = n;
     let x_ptr = x.as_mut_ptr();
     let n0 = if TRACK_MASK { total / b } else { total };
+    // Exact `pos / n0 == (pos * inv_n0) >> 32` for `0 <= pos <= MAX_PVQ_N`, `1 <= n0 <= MAX_PVQ_N`.
+    let inv_n0 = if TRACK_MASK && n0 > 0 {
+        (1u64 << 32).div_ceil(n0 as u64)
+    } else {
+        0
+    };
 
     let mask_bit = |pos: usize| -> u32 {
         if !TRACK_MASK {
             0
-        } else if n0 > 0 && pos / n0 < b {
-            1u32 << (pos / n0)
+        } else if n0 > 0 {
+            let band = ((pos as u64 * inv_n0) >> 32) as usize;
+            if band < b { 1u32 << band } else { 0 }
         } else {
             0
         }
@@ -3561,7 +3920,7 @@ unsafe fn cwrsi_unquant_avx2<const TRACK_MASK: bool>(
 
     // Closed-form O(1) fast exits for k == 1 and k == 2: no loop, no table reads,
     // no sqrt(ryy)/div, no second scale pass over `x`.
-    if k == 1 {
+    if SPARSE && k == 1 {
         // SAFETY: `x` has length >= `total`, `i < 2 * total`, so `pos < total`.
         unsafe {
             zero_f32_avx2(x_ptr, total);
@@ -3571,7 +3930,7 @@ unsafe fn cwrsi_unquant_avx2<const TRACK_MASK: bool>(
             return if TRACK_MASK { mask_bit(pos) } else { 1 };
         }
     }
-    if k == 2 {
+    if SPARSE && k == 2 {
         // SAFETY: `x` has length >= `total`, `i < 2 * total^2`.
         unsafe {
             zero_f32_avx2(x_ptr, total);
@@ -3603,19 +3962,245 @@ unsafe fn cwrsi_unquant_avx2<const TRACK_MASK: bool>(
         }
     }
 
+    // When `SPARSE` (`k <= 13`), there are at most 13 non-zero pulses: buffer
+    // `(pos, val)` with zero branches and write `val * g` directly after the
+    // single upfront zero-fill (no store-to-load forwarding or `scale_all` pass).
+    let mut pos_buf = [MaybeUninit::<u16>::uninit(); 13];
+    let mut val_buf = [MaybeUninit::<f32>::uninit(); 13];
+    let mut n_nz = 0usize;
     let mut ryy = 0u32;
     let mut mask = if TRACK_MASK { 0u32 } else { 1u32 };
-    let mut block = 0usize;
-    let mut in_block = 0usize;
     let mut j = 0usize;
-    let end = total - 2;
     let sign_bias = _mm256_set1_epi32(i32::MIN);
 
     // SAFETY: table bounds follow from `pvq_table_covers(total, k_init)`.
-    // Every `x_ptr.add(j)` is strictly below `total <= x.len()`.
     unsafe {
-        let scale_all = |ryy: u32| {
-            let g = inv_sqrt_u32(ryy) * gain;
+        zero_f32_avx2(x_ptr, total);
+
+        macro_rules! push_nz {
+            ($pos:expr, $val:expr) => {{
+                let pos = $pos;
+                let val = $val;
+                if SPARSE {
+                    pos_buf[n_nz].write(pos as u16);
+                    val_buf[n_nz].write(val);
+                    n_nz += 1;
+                } else {
+                    *x_ptr.add(pos) = val;
+                }
+            }};
+        }
+
+        'done: {
+            while n > 2 {
+                let k0 = k;
+                let (s, p) = if k >= n {
+                    let row = CELT_PVQ_U_DATA
+                        .as_ptr()
+                        .add(*CELT_PVQ_U_ROW.get_unchecked(n) as usize);
+                    let q = *row.add(k + 1);
+                    let s = -((i >= q) as i32);
+                    i -= q & (s as u32);
+                    let p = 'search: {
+                        while k >= n + 7 {
+                            let v = _mm256_loadu_si256(row.add(k - 7) as *const __m256i);
+                            let vi = _mm256_set1_epi32((i as i32) ^ i32::MIN);
+                            let gt = _mm256_cmpgt_epi32(_mm256_xor_si256(v, sign_bias), vi);
+                            let steps =
+                                _mm256_movemask_ps(_mm256_castsi256_ps(gt)).count_ones() as usize;
+                            if steps < 8 {
+                                k -= steps;
+                                break 'search *row.add(k);
+                            }
+                            k -= 8;
+                        }
+                        while k >= n + 3 {
+                            let u0 = *row.add(k);
+                            let u1 = *row.add(k - 1);
+                            let u2 = *row.add(k - 2);
+                            let u3 = *row.add(k - 3);
+                            let steps = (u0 > i) as usize
+                                + (u1 > i) as usize
+                                + (u2 > i) as usize
+                                + (u3 > i) as usize;
+                            if steps < 4 {
+                                k -= steps;
+                                break 'search *row.add(k);
+                            }
+                            k -= 4;
+                        }
+                        if *row.add(n) > i {
+                            k = n;
+                            loop {
+                                k -= 1;
+                                let p = pvq_u_unchecked(k, n);
+                                if p <= i {
+                                    break p;
+                                }
+                            }
+                        } else {
+                            let mut pk = *row.add(k);
+                            while pk > i {
+                                k -= 1;
+                                pk = *row.add(k);
+                            }
+                            pk
+                        }
+                    };
+                    (s, p)
+                } else {
+                    // O(k) centered zero-skipping: `dist = |i - V(n, k) / 2|` is
+                    // invariant across every consecutive zero dimension. Find the
+                    // next non-zero dimension `m` via AVX2 backward scan on
+                    // `PVQ_HALF_V[k]`, which only holds `k` in `1..=13`.
+                    let vrow = PVQ_HALF_V
+                        .as_ptr()
+                        .add(*PVQ_HALF_V_ROW.get_unchecked(k) as usize);
+                    let half_n = *vrow.add(n);
+                    let neg = i >= half_n;
+                    let dist = if neg { i - half_n } else { half_n - 1 - i };
+                    let mut m = n;
+                    if dist < *vrow.add(m - 1) {
+                        m -= 1;
+                        while m >= 8 && dist < *vrow.add(m - 8) {
+                            m -= 8;
+                        }
+                        if m >= 8 {
+                            let v = _mm256_loadu_si256(vrow.add(m - 8) as *const __m256i);
+                            let vd = _mm256_set1_epi32((dist as i32) ^ i32::MIN);
+                            let gt = _mm256_cmpgt_epi32(_mm256_xor_si256(v, sign_bias), vd);
+                            m -= _mm256_movemask_ps(_mm256_castsi256_ps(gt)).count_ones() as usize;
+                        } else {
+                            while m > 1 && dist < *vrow.add(m - 1) {
+                                m -= 1;
+                            }
+                        }
+                    }
+                    j = total - m;
+                    n = m;
+                    let half_m = *vrow.add(m);
+                    if m == 1 {
+                        let s = -(neg as i32);
+                        let mag = k as u32;
+                        push_nz!(j, ((mag as i32 + s) ^ s) as f32);
+                        ryy += mag * mag;
+                        if TRACK_MASK {
+                            mask |= mask_bit(j);
+                        }
+                        break 'done;
+                    }
+                    if m == 2 {
+                        i = if neg { half_m + dist } else { half_m - 1 - dist };
+                        break;
+                    }
+                    if m <= k {
+                        i = if neg { half_m + dist } else { half_m - 1 - dist };
+                        continue;
+                    }
+                    // `m > k` and `y[j]` is guaranteed non-zero. Since
+                    // `U(k + 1, m) == V(m, k)/2 + V(m - 1, k)/2`, subtracting
+                    // `half_m + half_prev` from `half_m + dist` simplifies to
+                    // `dist - half_prev`, saving a `pvq_u_unchecked(k + 1, n)` read.
+                    let half_prev = *vrow.add(m - 1);
+                    let s = -(neg as i32);
+                    i = if neg { dist - half_prev } else { half_m - 1 - dist };
+                    let p = loop {
+                        k -= 1;
+                        let p = pvq_u_unchecked(k, n);
+                        if p <= i {
+                            break p;
+                        }
+                    };
+                    (s, p)
+                };
+                i -= p;
+                let mag = (k0 - k) as u32;
+                if mag != 0 {
+                    push_nz!(j, ((mag as i32 + s) ^ s) as f32);
+                    ryy += mag * mag;
+                    if TRACK_MASK {
+                        mask |= mask_bit(j);
+                    }
+                }
+                j += 1;
+                n -= 1;
+                if k <= 2 {
+                    if k == 1 {
+                        let neg = i >= n as u32;
+                        let pos = j + if neg { 2 * n - 1 - i as usize } else { i as usize };
+                        push_nz!(pos, if neg { -1.0 } else { 1.0 });
+                        ryy += 1;
+                        if TRACK_MASK {
+                            mask |= mask_bit(pos);
+                        }
+                    } else if k == 2 {
+                        let half = (n * n) as u32;
+                        let neg0 = i >= half;
+                        let r = if neg0 { i - half } else { half - 1 - i };
+                        let m = (r as f32).sqrt() as usize + 1;
+                        let pos0 = j + (n - m);
+                        let off = if neg0 {
+                            r as usize - (m - 1) * (m - 1)
+                        } else {
+                            m * m - 1 - r as usize
+                        };
+                        if off == 0 {
+                            push_nz!(pos0, if neg0 { -2.0 } else { 2.0 });
+                            ryy += 4;
+                            if TRACK_MASK {
+                                mask |= mask_bit(pos0);
+                            }
+                        } else {
+                            push_nz!(pos0, if neg0 { -1.0 } else { 1.0 });
+                            let rem = off - 1;
+                            let neg1 = rem >= m - 1;
+                            let pos1 = pos0 + 1 + if neg1 { 2 * (m - 1) - 1 - rem } else { rem };
+                            push_nz!(pos1, if neg1 { -1.0 } else { 1.0 });
+                            ryy += 2;
+                            if TRACK_MASK {
+                                mask |= mask_bit(pos0) | mask_bit(pos1);
+                            }
+                        }
+                    }
+                    break 'done;
+                }
+            }
+            // n == 2
+            let end = total - 2;
+            let p = 2 * k as u32 + 1;
+            let s = -((i >= p) as i32);
+            i -= p & (s as u32);
+            let k0 = k;
+            k = ((i + 1) >> 1) as usize;
+            if k != 0 {
+                i -= 2 * k as u32 - 1;
+            }
+            let mag0 = (k0 - k) as u32;
+            if mag0 != 0 {
+                push_nz!(end, ((mag0 as i32 + s) ^ s) as f32);
+                ryy += mag0 * mag0;
+                if TRACK_MASK {
+                    mask |= mask_bit(end);
+                }
+            }
+            // n == 1
+            let s = -(i as i32);
+            let mag1 = k as u32;
+            if mag1 != 0 {
+                push_nz!(end + 1, ((mag1 as i32 + s) ^ s) as f32);
+                ryy += mag1 * mag1;
+                if TRACK_MASK {
+                    mask |= mask_bit(end + 1);
+                }
+            }
+        }
+
+        let g = inv_sqrt_u32(ryy) * gain;
+        if SPARSE {
+            for t in 0..n_nz {
+                *x_ptr.add(pos_buf[t].assume_init() as usize) = val_buf[t].assume_init() * g;
+            }
+        } else {
             let vg = _mm256_set1_ps(g);
             let mut t = 0usize;
             while t + 8 <= total {
@@ -3627,186 +4212,7 @@ unsafe fn cwrsi_unquant_avx2<const TRACK_MASK: bool>(
                 *x_ptr.add(t) *= g;
                 t += 1;
             }
-        };
-
-        while j < end {
-            let k0 = k;
-            let (s, p) = if k >= n {
-                let row = CELT_PVQ_U_DATA
-                    .as_ptr()
-                    .add(*CELT_PVQ_U_ROW.get_unchecked(n) as usize);
-                let q = *row.add(k + 1);
-                let s = -((i >= q) as i32);
-                i -= q & (s as u32);
-                let p = 'search: {
-                    while k >= n + 7 {
-                        let v = _mm256_loadu_si256(row.add(k - 7) as *const __m256i);
-                        let vi = _mm256_set1_epi32((i as i32) ^ i32::MIN);
-                        let gt = _mm256_cmpgt_epi32(_mm256_xor_si256(v, sign_bias), vi);
-                        let steps = _mm256_movemask_ps(_mm256_castsi256_ps(gt)).count_ones() as usize;
-                        if steps < 8 {
-                            k -= steps;
-                            break 'search *row.add(k);
-                        }
-                        k -= 8;
-                    }
-                    while k >= n + 3 {
-                        let u0 = *row.add(k);
-                        let u1 = *row.add(k - 1);
-                        let u2 = *row.add(k - 2);
-                        let u3 = *row.add(k - 3);
-                        let steps = (u0 > i) as usize + (u1 > i) as usize + (u2 > i) as usize + (u3 > i) as usize;
-                        if steps < 4 {
-                            k -= steps;
-                            break 'search *row.add(k);
-                        }
-                        k -= 4;
-                    }
-                    if *row.add(n) > i {
-                        k = n;
-                        loop {
-                            k -= 1;
-                            let p = pvq_u_unchecked(k, n);
-                            if p <= i {
-                                break p;
-                            }
-                        }
-                    } else {
-                        let mut pk = *row.add(k);
-                        while pk > i {
-                            k -= 1;
-                            pk = *row.add(k);
-                        }
-                        pk
-                    }
-                };
-                (s, p)
-            } else {
-                let p0 = pvq_u_unchecked(k, n);
-                let q = pvq_u_unchecked(k + 1, n);
-                if p0 <= i && i < q {
-                    i -= p0;
-                    *x_ptr.add(j) = 0.0;
-                    j += 1;
-                    n -= 1;
-                    if TRACK_MASK {
-                        in_block += 1;
-                        if in_block == n0 {
-                            in_block = 0;
-                            block += 1;
-                        }
-                    }
-                    continue;
-                }
-                let s = -((i >= q) as i32);
-                i -= q & (s as u32);
-                let p = loop {
-                    k -= 1;
-                    let p = pvq_u_unchecked(k, n);
-                    if p <= i {
-                        break p;
-                    }
-                };
-                (s, p)
-            };
-            i -= p;
-            let mag = (k0 - k) as u32;
-            let val = (mag as i32 + s) ^ s;
-            *x_ptr.add(j) = val as f32;
-            if mag != 0 {
-                ryy += mag * mag;
-                if TRACK_MASK && block < b {
-                    mask |= 1u32 << block;
-                }
-            }
-            j += 1;
-            n -= 1;
-            if TRACK_MASK {
-                in_block += 1;
-                if in_block == n0 {
-                    in_block = 0;
-                    block += 1;
-                }
-            }
-            if k <= 2 {
-                zero_f32_avx2(x_ptr.add(j), total - j);
-                if k == 1 {
-                    let neg = i >= n as u32;
-                    let pos = j + if neg { 2 * n - 1 - i as usize } else { i as usize };
-                    *x_ptr.add(pos) = if neg { -1.0 } else { 1.0 };
-                    ryy += 1;
-                    if TRACK_MASK {
-                        mask |= mask_bit(pos);
-                    }
-                } else if k == 2 {
-                    let half = (n * n) as u32;
-                    let neg0 = i >= half;
-                    let r = if neg0 { i - half } else { half - 1 - i };
-                    let m = (r as f32).sqrt() as usize + 1;
-                    let pos0 = j + (n - m);
-                    let off = if neg0 {
-                        r as usize - (m - 1) * (m - 1)
-                    } else {
-                        m * m - 1 - r as usize
-                    };
-                    if off == 0 {
-                        *x_ptr.add(pos0) = if neg0 { -2.0 } else { 2.0 };
-                        ryy += 4;
-                        if TRACK_MASK {
-                            mask |= mask_bit(pos0);
-                        }
-                    } else {
-                        *x_ptr.add(pos0) = if neg0 { -1.0 } else { 1.0 };
-                        let rem = off - 1;
-                        let neg1 = rem >= m - 1;
-                        let pos1 = pos0 + 1 + if neg1 { 2 * (m - 1) - 1 - rem } else { rem };
-                        *x_ptr.add(pos1) = if neg1 { -1.0 } else { 1.0 };
-                        ryy += 2;
-                        if TRACK_MASK {
-                            mask |= mask_bit(pos0) | mask_bit(pos1);
-                        }
-                    }
-                }
-                scale_all(ryy);
-                return mask;
-            }
         }
-        // n == 2
-        let p = 2 * k as u32 + 1;
-        let s = -((i >= p) as i32);
-        i -= p & (s as u32);
-        let k0 = k;
-        k = ((i + 1) >> 1) as usize;
-        if k != 0 {
-            i -= 2 * k as u32 - 1;
-        }
-        let mag0 = (k0 - k) as u32;
-        let val0 = (mag0 as i32 + s) ^ s;
-        *x_ptr.add(end) = val0 as f32;
-        if mag0 != 0 {
-            ryy += mag0 * mag0;
-            if TRACK_MASK && block < b {
-                mask |= 1u32 << block;
-            }
-        }
-        if TRACK_MASK {
-            in_block += 1;
-            if in_block == n0 {
-                block += 1;
-            }
-        }
-        // n == 1
-        let s = -(i as i32);
-        let mag1 = k as u32;
-        let val1 = (mag1 as i32 + s) ^ s;
-        *x_ptr.add(end + 1) = val1 as f32;
-        if mag1 != 0 {
-            ryy += mag1 * mag1;
-            if TRACK_MASK && block < b {
-                mask |= 1u32 << block;
-            }
-        }
-        scale_all(ryy);
     }
     mask
 }
@@ -3844,6 +4250,7 @@ pub(crate) fn alg_unquant_with(
         && n >= 2
         && pvq_table_covers(n as u32, k as u32)
         && crate::compat::x86_has_avx2_fma()
+        && crate::compat::x86_has_popcnt()
     {
         // SAFETY: the table covers `(n, k)` and runtime probe verified AVX2+FMA.
         let ft = unsafe { pvq_v_unchecked(n as u32, k as u32) }.min(u32::MAX as u64) as u32;
@@ -3866,6 +4273,54 @@ pub(crate) fn alg_unquant_with(
 
     #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
     let mask = {
+        let mut y_mu = [MaybeUninit::<i32>::uninit(); MAX_PVQ_N];
+        let y = decode_pulses_uninit(&mut y_mu[..n], n as u32, k as u32, rc);
+        let mask = extract_collapse_mask(y, n, stride);
+        alg_quant_resynth(y, x, n, gain);
+        mask
+    };
+
+    if let Some(cache) = rotations {
+        if let Some(factor_k) = rotation_factor_k(n, stride, k, spread) {
+            let (c, s) = cache.cos_sin(n, factor_k);
+            exp_rotation_with(x, n, -1, stride, c, s);
+        }
+    } else {
+        exp_rotation(x, n, -1, stride, k, spread);
+    }
+
+    mask
+}
+
+/// `alg_unquant_with` specialized for callers already inside an `avx2,fma,popcnt`
+/// region (avoids repeated runtime feature probes and target-feature barriers).
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[target_feature(enable = "avx2,fma,popcnt")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn alg_unquant_avx2(
+    x: &mut [f32],
+    n: usize,
+    k: i32,
+    spread: i32,
+    stride: usize,
+    rc: &mut RangeCoder,
+    gain: f32,
+    rotations: Option<&mut RotationCache>,
+) -> u32 {
+    assert!(n <= MAX_PVQ_N, "band of {n} values exceeds MAX_PVQ_N");
+    let mask = if k > 0 && n >= 2 && pvq_table_covers(n as u32, k as u32) {
+        // SAFETY: the table covers `(n, k)` and caller verified AVX2+FMA+POPCNT.
+        let ft = unsafe { pvq_v_unchecked(n as u32, k as u32) }.min(u32::MAX as u64) as u32;
+        let fl = rc.dec_uint(ft).min(ft - 1);
+        // SAFETY: `(n, k)` is in the table, `fl < ft <= V(n, k)`, and AVX2+FMA+POPCNT verified.
+        unsafe {
+            if stride <= 1 {
+                cwrsi_unquant_avx2::<false>(x, n, k as usize, stride, fl, gain)
+            } else {
+                cwrsi_unquant_avx2::<true>(x, n, k as usize, stride, fl, gain)
+            }
+        }
+    } else {
         let mut y_mu = [MaybeUninit::<i32>::uninit(); MAX_PVQ_N];
         let y = decode_pulses_uninit(&mut y_mu[..n], n as u32, k as u32, rc);
         let mask = extract_collapse_mask(y, n, stride);
@@ -5016,6 +5471,101 @@ mod tests {
                     unsafe { magnitude_sum_old_kernel(&abs_x) }.to_bits(),
                     "old kernel, n {n}"
                 );
+            }
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    #[test]
+    fn cwrsi_unquant_avx2_matches_reference() {
+        if !crate::compat::x86_has_avx2_fma() || !crate::compat::x86_has_popcnt() {
+            return;
+        }
+        // 1. INV_SQRT_U32 is bit-exact for 0..=64.
+        for n in 0..INV_SQRT_U32.len() {
+            let want = 1.0f32 / (1e-15f32 + n as f32).sqrt();
+            assert_eq!(INV_SQRT_U32[n].to_bits(), want.to_bits(), "INV_SQRT_U32[{n}]");
+        }
+        // 2. inv_n0 division matches integer division for every codec size.
+        for n0 in 1..=MAX_PVQ_N {
+            let inv_n0 = ((1u64 << 32) + n0 as u64 - 1) / n0 as u64;
+            for pos in 0..MAX_PVQ_N {
+                assert_eq!(((pos as u64 * inv_n0) >> 32) as usize, pos / n0);
+            }
+        }
+        // 3. Exhaustive check over boundary shapes and randomized indices
+        //    covering k=1, k=2, k=3..13, k>=n, m==1, m==2, m<=k, and spill (n_nz > 32).
+        let mut rng = Lcg(0xC0DE_51D0);
+        let gain = 1.75f32;
+        let check_case = |n: usize, k: usize, b: usize, idx: u32, track: bool| {
+            let mut y = vec![0i32; n];
+            // SAFETY: callers only pass `(n, k)` covered by the table and `idx < V(n, k)`.
+            unsafe { cwrsi_table(n, k, idx, &mut y) };
+            let want_mask = extract_collapse_mask(&y, n, b);
+            let mut want_x = vec![0.0f32; n];
+            alg_quant_resynth(&y, &mut want_x, n, gain);
+
+            let mut got_x = vec![123.0f32; n];
+            // SAFETY: runtime probe verified AVX2+FMA+POPCNT.
+            let got_mask = unsafe {
+                if track {
+                    cwrsi_unquant_avx2::<true>(&mut got_x, n, k, b, idx, gain)
+                } else {
+                    cwrsi_unquant_avx2::<false>(&mut got_x, n, k, b, idx, gain)
+                }
+            };
+            assert_eq!(got_mask, want_mask, "mask n={n} k={k} b={b} idx={idx} track={track}");
+            for t in 0..n {
+                assert_eq!(
+                    got_x[t].to_bits(),
+                    want_x[t].to_bits(),
+                    "x[{t}] n={n} k={k} b={b} idx={idx} track={track}"
+                );
+            }
+        };
+
+        for &n in &[2usize, 3, 4, 5, 6, 7, 8, 9, 10, 12, 16, 17, 24, 31, 32, 33, 48, 64, 96, 144, 176] {
+            for k in 1..=14usize {
+                if !pvq_table_covers(n as u32, k as u32) {
+                    continue;
+                }
+                // SAFETY: `pvq_table_covers(n, k)` holds.
+                let v = unsafe { pvq_v_unchecked(n as u32, k as u32) }.min(u32::MAX as u64) as u32;
+                let half = v / 2;
+                let mut indices = vec![0u32, 1, v - 1, v - 2, half, half.saturating_sub(1)];
+                // Hit m == 1, m == 2, m <= k, and centered zero-skip transitions.
+                for d in [0u32, 1, 2, 3, 7, 15, 31, 63, 127] {
+                    if d < half {
+                        indices.push(half + d);
+                        indices.push(half - 1 - d);
+                    }
+                }
+                for _ in 0..16 {
+                    indices.push(rng.next_u32() % v);
+                }
+                for idx in indices {
+                    check_case(n, k, 1, idx, false);
+                    for &b in &[2usize, 4, 8] {
+                        if n >= b && n % b == 0 {
+                            check_case(n, k, b, idx, true);
+                        }
+                    }
+                }
+            }
+        }
+        // High-k cases where k >= n and n_nz can exceed DEFER_CAP (32).
+        for &(n, k) in &[(2usize, 20usize), (3, 18), (4, 30), (6, 40), (8, 25), (12, 16), (36, 6), (48, 6)] {
+            if !pvq_table_covers(n as u32, k as u32) {
+                continue;
+            }
+            // SAFETY: `pvq_table_covers(n, k)` holds.
+            let v = unsafe { pvq_v_unchecked(n as u32, k as u32) }.min(u32::MAX as u64) as u32;
+            for s in 0..12u32 {
+                let idx = if s == 0 { 0 } else if s == 1 { v - 1 } else if s == 2 { v / 2 } else { rng.next_u32() % v };
+                check_case(n, k, 1, idx, false);
+                if n % 2 == 0 {
+                    check_case(n, k, 2, idx, true);
+                }
             }
         }
     }

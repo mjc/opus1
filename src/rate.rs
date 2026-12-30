@@ -70,7 +70,8 @@ pub fn bits2pulses(m: &CeltMode, band: usize, lm: i32, bits: i32) -> i32 {
     if let Some(row) = m.cache.bits.get(start..start + 48)
         && let Ok(row) = <&[u8; 48]>::try_from(row)
         && crate::compat::x86_has_avx2_fma()
-        // SAFETY: runtime probe verified AVX2.
+        && crate::compat::x86_has_popcnt()
+        // SAFETY: runtime probe verified AVX2 and POPCNT.
         && let Some(q) = unsafe { bits2pulses_avx2(row, bits) }
     {
         return q;
@@ -111,8 +112,8 @@ fn bits2pulses_bisect(cache: &[u8], bits: i32) -> i32 {
 /// instead of a 6-step dependent bisection. Bit-exact with
 /// `bits2pulses_bisect` when the row is non-decreasing and `K <= 40`.
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-#[target_feature(enable = "avx2")]
-fn bits2pulses_avx2(row: &[u8; 48], bits: i32) -> Option<i32> {
+#[target_feature(enable = "avx2,popcnt")]
+pub(crate) fn bits2pulses_avx2(row: &[u8; 48], bits: i32) -> Option<i32> {
     use core::arch::x86_64::*;
 
     let k = row[0] as usize;

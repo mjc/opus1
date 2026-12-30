@@ -543,6 +543,43 @@ pub fn parse(data: &[u8], framing: Framing) -> Result<ParsedPacket, Error> {
 /// Every stream but the last is self-delimited. All streams must have the
 /// same duration. Returns that duration in samples per channel at
 /// `sampling_rate`.
+/// Like [`multistream_validate`], and writes each stream's `(offset, len)`
+/// sub-slice inside `data` into `ranges[..nb_streams]`.
+pub fn multistream_split(
+    data: &[u8],
+    nb_streams: usize,
+    sampling_rate: SampleRate,
+    ranges: &mut [(usize, usize)],
+) -> Result<usize, Error> {
+    if nb_streams == 0 || ranges.len() < nb_streams {
+        return Err(Error::BAD_ARG);
+    }
+    let mut offset = 0usize;
+    let mut samples = 0usize;
+    for (s, range) in ranges[..nb_streams].iter_mut().enumerate() {
+        let rest = data.get(offset..).ok_or(Error::INVALID_PACKET)?;
+        if rest.is_empty() {
+            return Err(Error::INVALID_PACKET);
+        }
+        let packet = parse(rest, Framing::from_flag(s != nb_streams - 1))?;
+        let tmp_samples = packet.count * samples_per_frame(packet.toc, sampling_rate);
+        if tmp_samples as i64 * 25 > sampling_rate.hz() as i64 * 3 {
+            return Err(Error::INVALID_PACKET);
+        }
+        if s != 0 && samples != tmp_samples {
+            return Err(Error::INVALID_PACKET);
+        }
+        samples = tmp_samples;
+        let len = packet.packet_offset;
+        if len > rest.len() {
+            return Err(Error::INVALID_PACKET);
+        }
+        *range = (offset, len);
+        offset += len;
+    }
+    Ok(samples)
+}
+
 pub fn multistream_validate(
     data: &[u8],
     nb_streams: usize,

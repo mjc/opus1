@@ -1163,11 +1163,46 @@ fn quant_partition<const ENCODE_ONLY: bool>(
     gain: f32,
     fill: u32,
 ) -> u32 {
+    quant_partition_body::<ENCODE_ONLY, false>(ctx, x, n, b, b_blocks, lowband, lm, gain, fill)
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[target_feature(enable = "avx2,fma,popcnt")]
+#[allow(clippy::too_many_arguments)]
+fn quant_partition_dec_avx2(
+    ctx: &mut BandCtx,
+    x: &mut [f32],
+    n: usize,
+    b: i32,
+    b_blocks: i32,
+    lowband: Option<&mut [f32]>,
+    lm: i32,
+    gain: f32,
+    fill: u32,
+) -> u32 {
+    quant_partition_body::<false, true>(ctx, x, n, b, b_blocks, lowband, lm, gain, fill)
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn quant_partition_body<const ENCODE_ONLY: bool, const AVX2_DEC: bool>(
+    ctx: &mut BandCtx,
+    x: &mut [f32],
+    n: usize,
+    b: i32,
+    b_blocks: i32,
+    lowband: Option<&mut [f32]>,
+    lm: i32,
+    gain: f32,
+    fill: u32,
+) -> u32 {
     if !band_should_split(ctx.m, ctx.i, lm, n, b) {
         if !ENCODE_ONLY {
-            return quant_partition_leaf::<false>(ctx, x, n, b, b_blocks, lowband, lm, gain, fill);
+            return quant_partition_leaf::<false, AVX2_DEC>(
+                ctx, x, n, b, b_blocks, lowband, lm, gain, fill,
+            );
         }
-        let leaf = quant_partition_leaf::<true>;
+        let leaf = quant_partition_leaf::<true, false>;
         return match n {
             2 => leaf(ctx, x, 2, b, b_blocks, lowband, lm, gain, fill),
             4 => leaf(ctx, x, 4, b, b_blocks, lowband, lm, gain, fill),
@@ -1223,18 +1258,32 @@ fn quant_partition<const ENCODE_ONLY: bool>(
         None => (None, None),
     };
 
+    macro_rules! recurse {
+        ($ctx:expr, $x:expr, $n:expr, $bits:expr, $bb:expr, $lb:expr, $lm:expr, $g:expr, $f:expr) => {{
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            if AVX2_DEC {
+                // SAFETY: `AVX2_DEC` is only instantiated inside `quant_partition_dec_avx2`.
+                unsafe { quant_partition_dec_avx2($ctx, $x, $n, $bits, $bb, $lb, $lm, $g, $f) }
+            } else {
+                quant_partition::<ENCODE_ONLY>($ctx, $x, $n, $bits, $bb, $lb, $lm, $g, $f)
+            }
+            #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+            quant_partition::<ENCODE_ONLY>($ctx, $x, $n, $bits, $bb, $lb, $lm, $g, $f)
+        }};
+    }
+
     // The half with more bits goes first. The bits it leaves unused go to
     // the other half.
     let rebalance = ctx.remaining_bits;
     if mbits >= sbits {
-        let mut cm = quant_partition::<ENCODE_ONLY>(
-            ctx, x_mid, mid, mbits, b_blocks, lb_mid, lm, mid_gain, fill,
+        let mut cm = recurse!(
+            ctx, x_mid, mid, mbits, b_blocks, lb_mid, lm, mid_gain, fill
         );
         let rebalance = mbits - (rebalance - ctx.remaining_bits);
         if rebalance > (3 << 3) && sctx.itheta != 0 {
             sbits += rebalance - (3 << 3);
         }
-        cm |= quant_partition::<ENCODE_ONLY>(
+        cm |= recurse!(
             ctx,
             x_side,
             mid,
@@ -1243,11 +1292,11 @@ fn quant_partition<const ENCODE_ONLY: bool>(
             lb_side,
             lm,
             side_gain,
-            fill >> b_blocks,
+            fill >> b_blocks
         ) << (b0 >> 1);
         cm
     } else {
-        let mut cm = quant_partition::<ENCODE_ONLY>(
+        let mut cm = recurse!(
             ctx,
             x_side,
             mid,
@@ -1256,14 +1305,14 @@ fn quant_partition<const ENCODE_ONLY: bool>(
             lb_side,
             lm,
             side_gain,
-            fill >> b_blocks,
+            fill >> b_blocks
         ) << (b0 >> 1);
         let rebalance = sbits - (rebalance - ctx.remaining_bits);
         if rebalance > (3 << 3) && sctx.itheta != 16384 {
             mbits += rebalance - (3 << 3);
         }
-        cm |= quant_partition::<ENCODE_ONLY>(
-            ctx, x_mid, mid, mbits, b_blocks, lb_mid, lm, mid_gain, fill,
+        cm |= recurse!(
+            ctx, x_mid, mid, mbits, b_blocks, lb_mid, lm, mid_gain, fill
         );
         cm
     }
@@ -1275,7 +1324,7 @@ fn quant_partition<const ENCODE_ONLY: bool>(
 /// collapse mask of the part. See `quant_partition` for `ENCODE_ONLY`.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn quant_partition_leaf<const ENCODE_ONLY: bool>(
+fn quant_partition_leaf<const ENCODE_ONLY: bool, const AVX2_DEC: bool>(
     ctx: &mut BandCtx,
     x: &mut [f32],
     n: usize,
@@ -1288,10 +1337,38 @@ fn quant_partition_leaf<const ENCODE_ONLY: bool>(
 ) -> u32 {
     let (encode, resynth) = if ENCODE_ONLY {
         (true, false)
+    } else if AVX2_DEC {
+        (false, true)
     } else {
         (ctx.encode, ctx.resynth)
     };
-    let mut q = bits2pulses(ctx.m, ctx.i, lm, b);
+    let mut q = if AVX2_DEC {
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        {
+            let idx = (lm + 1) as usize * ctx.m.nb_ebands + ctx.i;
+            let cache_index = ctx.m.cache.index[idx];
+            if cache_index < 0 {
+                0
+            } else {
+                let start = cache_index as usize;
+                if let Some(row) = ctx.m.cache.bits.get(start..start + 48)
+                    && let Ok(row) = <&[u8; 48]>::try_from(row)
+                    // SAFETY: `AVX2_DEC` is only instantiated inside `avx2,fma,popcnt`.
+                    && let Some(q) = unsafe { crate::rate::bits2pulses_avx2(row, b) }
+                {
+                    q
+                } else {
+                    bits2pulses(ctx.m, ctx.i, lm, b)
+                }
+            }
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+        {
+            bits2pulses(ctx.m, ctx.i, lm, b)
+        }
+    } else {
+        bits2pulses(ctx.m, ctx.i, lm, b)
+    };
     let mut curr_bits = pulses2bits(ctx.m, ctx.i, lm, q);
     ctx.remaining_bits -= curr_bits;
     // C: "Ensures we can never bust the budget".
@@ -1314,6 +1391,32 @@ fn quant_partition_leaf<const ENCODE_ONLY: bool>(
                 ctx.rc,
                 gain,
                 resynth,
+                ctx.rotations.as_deref_mut(),
+            )
+        } else if AVX2_DEC {
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            // SAFETY: `AVX2_DEC` is only instantiated inside `avx2,fma,popcnt`.
+            unsafe {
+                crate::pvq::alg_unquant_avx2(
+                    x,
+                    n,
+                    k,
+                    ctx.spread,
+                    b_blocks as usize,
+                    ctx.rc,
+                    gain,
+                    ctx.rotations.as_deref_mut(),
+                )
+            }
+            #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+            alg_unquant_with(
+                x,
+                n,
+                k,
+                ctx.spread,
+                b_blocks as usize,
+                ctx.rc,
+                gain,
                 ctx.rotations.as_deref_mut(),
             )
         } else {
@@ -1402,37 +1505,119 @@ unsafe fn hadamard_written(tmp: &HadamardScratch, n: usize) -> &[f32] {
     unsafe { &*(tmp as *const [core::mem::MaybeUninit<f32>] as *const [f32]) }
 }
 
-/// `deinterleave_hadamard` for `S` rows; `x` holds exactly `n0 * S` values
-/// and `n0 >= 1`. Value `i` of every group goes to row `order[i]`, or to row
-/// `i` without an order.
-///
-/// The number of rows is a constant so that the compiler can use vector
-/// loads that skip `S - 1` values.
+/// Copy `n` floats from `tmp` back to `x` using SSE2 stores (avoids glibc `memcpy` PLT).
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 #[inline(always)]
-fn deinterleave_rows<const S: usize>(x: &mut [f32], n0: usize, order: Option<&[i32]>) {
-    let n = x.len();
-    debug_assert!(n0 >= 1 && n == n0 * S);
-    let mut tmp_buf: HadamardScratch = [core::mem::MaybeUninit::uninit(); MAX_PVQ_N];
-    {
-        // A band never has more than MAX_PVQ_N values; a longer one panics here.
-        let mut rows_left = tmp_buf[..n].chunks_exact_mut(n0);
-        let mut rows: [Option<&mut [core::mem::MaybeUninit<f32>]>; S] =
-            core::array::from_fn(|_| rows_left.next());
-        let (groups, _) = x.as_chunks::<S>();
-        for i in 0..S {
-            let row = order.map_or(i, |o| o[i] as usize);
-            // Each row is handed out once. A row that is asked for twice
-            // means the order is not a permutation.
-            let dst = rows[row].take().expect("each row is used once");
-            for (d, g) in dst.iter_mut().zip(groups) {
-                d.write(g[i]);
+unsafe fn copy_f32_sse2(dst: *mut f32, src: *const f32, n: usize) {
+    use core::arch::x86_64::*;
+    let mut t = 0usize;
+    // SAFETY: caller guarantees `src` and `dst` are non-overlapping and valid for `n` floats.
+    unsafe {
+        if n >= 4 {
+            while t + 4 < n {
+                _mm_storeu_ps(dst.add(t), _mm_loadu_ps(src.add(t)));
+                t += 4;
+            }
+            _mm_storeu_ps(dst.add(n - 4), _mm_loadu_ps(src.add(n - 4)));
+        } else {
+            while t < n {
+                *dst.add(t) = *src.add(t);
+                t += 1;
             }
         }
     }
-    // SAFETY: the loop above ran `S` times and took a different row of
-    // `tmp_buf[..n]` each time, so it used all `S` rows. `x` has `n0` groups,
-    // so every row of `n0` values was written completely.
-    x.copy_from_slice(unsafe { hadamard_written(&tmp_buf, n) });
+}
+
+/// `deinterleave_hadamard` for `S` rows; `x` holds exactly `n0 * S` values
+/// and `n0 >= 1`. Value `i` of every group goes to row `order[i]`, or to row
+/// `i` without an order.
+#[inline(always)]
+fn deinterleave_rows<const S: usize>(x: &mut [f32], n0: usize, order: Option<&[i32]>) {
+    let n = x.len();
+    assert!(n <= MAX_PVQ_N, "band of {n} values exceeds MAX_PVQ_N");
+    debug_assert!(n0 >= 1 && n == n0 * S);
+    let o: [usize; S] = core::array::from_fn(|i| order.map_or(i, |ord| ord[i] as usize));
+    let mut tmp_buf: HadamardScratch = [core::mem::MaybeUninit::uninit(); MAX_PVQ_N];
+    let xp = x.as_ptr();
+    let tp = tmp_buf.as_mut_ptr() as *mut f32;
+
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    // SAFETY: `n == n0 * S <= MAX_PVQ_N`, and every `o[i]` is a distinct index in `0..S`.
+    unsafe {
+        use core::arch::x86_64::*;
+        let mut j = 0usize;
+        if S == 2 {
+            while j + 4 <= n0 {
+                let a = _mm_loadu_ps(xp.add(j * 2));
+                let b = _mm_loadu_ps(xp.add(j * 2 + 4));
+                _mm_storeu_ps(tp.add(o[0] * n0 + j), _mm_shuffle_ps(a, b, 0x88));
+                _mm_storeu_ps(tp.add(o[1] * n0 + j), _mm_shuffle_ps(a, b, 0xDD));
+                j += 4;
+            }
+        } else if S == 4 {
+            while j + 4 <= n0 {
+                let mut r0 = _mm_loadu_ps(xp.add(j * 4));
+                let mut r1 = _mm_loadu_ps(xp.add(j * 4 + 4));
+                let mut r2 = _mm_loadu_ps(xp.add(j * 4 + 8));
+                let mut r3 = _mm_loadu_ps(xp.add(j * 4 + 12));
+                _MM_TRANSPOSE4_PS(&mut r0, &mut r1, &mut r2, &mut r3);
+                _mm_storeu_ps(tp.add(o[0] * n0 + j), r0);
+                _mm_storeu_ps(tp.add(o[1] * n0 + j), r1);
+                _mm_storeu_ps(tp.add(o[2] * n0 + j), r2);
+                _mm_storeu_ps(tp.add(o[3] * n0 + j), r3);
+                j += 4;
+            }
+        } else if S == 8 {
+            while j + 4 <= n0 {
+                let mut l0 = _mm_loadu_ps(xp.add(j * 8));
+                let mut l1 = _mm_loadu_ps(xp.add((j + 1) * 8));
+                let mut l2 = _mm_loadu_ps(xp.add((j + 2) * 8));
+                let mut l3 = _mm_loadu_ps(xp.add((j + 3) * 8));
+                _MM_TRANSPOSE4_PS(&mut l0, &mut l1, &mut l2, &mut l3);
+                _mm_storeu_ps(tp.add(o[0] * n0 + j), l0);
+                _mm_storeu_ps(tp.add(o[1] * n0 + j), l1);
+                _mm_storeu_ps(tp.add(o[2] * n0 + j), l2);
+                _mm_storeu_ps(tp.add(o[3] * n0 + j), l3);
+
+                let mut h0 = _mm_loadu_ps(xp.add(j * 8 + 4));
+                let mut h1 = _mm_loadu_ps(xp.add((j + 1) * 8 + 4));
+                let mut h2 = _mm_loadu_ps(xp.add((j + 2) * 8 + 4));
+                let mut h3 = _mm_loadu_ps(xp.add((j + 3) * 8 + 4));
+                _MM_TRANSPOSE4_PS(&mut h0, &mut h1, &mut h2, &mut h3);
+                _mm_storeu_ps(tp.add(o[4] * n0 + j), h0);
+                _mm_storeu_ps(tp.add(o[5] * n0 + j), h1);
+                _mm_storeu_ps(tp.add(o[6] * n0 + j), h2);
+                _mm_storeu_ps(tp.add(o[7] * n0 + j), h3);
+                j += 4;
+            }
+        }
+        while j < n0 {
+            for i in 0..S {
+                *tp.add(o[i] * n0 + j) = *xp.add(j * S + i);
+            }
+            j += 1;
+        }
+        copy_f32_sse2(x.as_mut_ptr(), tp, n);
+    }
+
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+    {
+        {
+            let mut rows_left = tmp_buf[..n].chunks_exact_mut(n0);
+            let mut rows: [Option<&mut [core::mem::MaybeUninit<f32>]>; S] =
+                core::array::from_fn(|_| rows_left.next());
+            let (groups, _) = x.as_chunks::<S>();
+            for i in 0..S {
+                let row = o[i];
+                let dst = rows[row].take().expect("each row is used once");
+                for (d, g) in dst.iter_mut().zip(groups) {
+                    d.write(g[i]);
+                }
+            }
+        }
+        // SAFETY: all `S` distinct rows of `n0` values were written.
+        x.copy_from_slice(unsafe { hadamard_written(&tmp_buf, n) });
+    }
 }
 
 /// `interleave_hadamard` for `S` rows; `x` holds exactly `n0 * S` values.
@@ -1441,23 +1626,87 @@ fn deinterleave_rows<const S: usize>(x: &mut [f32], n0: usize, order: Option<&[i
 #[inline(always)]
 fn interleave_rows<const S: usize>(x: &mut [f32], n0: usize, order: Option<&[i32]>) {
     let n = x.len();
+    assert!(n <= MAX_PVQ_N, "band of {n} values exceeds MAX_PVQ_N");
     debug_assert!(n == n0 * S);
+    let o: [usize; S] = core::array::from_fn(|i| order.map_or(i, |ord| ord[i] as usize));
     let mut tmp_buf: HadamardScratch = [core::mem::MaybeUninit::uninit(); MAX_PVQ_N];
-    {
-        // A band never has more than MAX_PVQ_N values; a longer one panics here.
-        let (groups, _) = tmp_buf[..n].as_chunks_mut::<S>();
-        for i in 0..S {
-            let row = order.map_or(i, |o| o[i] as usize);
-            let src = &x[row * n0..(row + 1) * n0];
-            for (g, &v) in groups.iter_mut().zip(src) {
-                g[i].write(v);
+    let xp = x.as_ptr();
+    let tp = tmp_buf.as_mut_ptr() as *mut f32;
+
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    // SAFETY: `n == n0 * S <= MAX_PVQ_N`, and every `o[i]` is a distinct index in `0..S`.
+    unsafe {
+        use core::arch::x86_64::*;
+        let mut j = 0usize;
+        if S == 2 {
+            while j + 4 <= n0 {
+                let r0 = _mm_loadu_ps(xp.add(o[0] * n0 + j));
+                let r1 = _mm_loadu_ps(xp.add(o[1] * n0 + j));
+                _mm_storeu_ps(tp.add(j * 2), _mm_unpacklo_ps(r0, r1));
+                _mm_storeu_ps(tp.add(j * 2 + 4), _mm_unpackhi_ps(r0, r1));
+                j += 4;
+            }
+        } else if S == 4 {
+            while j + 4 <= n0 {
+                let mut r0 = _mm_loadu_ps(xp.add(o[0] * n0 + j));
+                let mut r1 = _mm_loadu_ps(xp.add(o[1] * n0 + j));
+                let mut r2 = _mm_loadu_ps(xp.add(o[2] * n0 + j));
+                let mut r3 = _mm_loadu_ps(xp.add(o[3] * n0 + j));
+                _MM_TRANSPOSE4_PS(&mut r0, &mut r1, &mut r2, &mut r3);
+                _mm_storeu_ps(tp.add(j * 4), r0);
+                _mm_storeu_ps(tp.add(j * 4 + 4), r1);
+                _mm_storeu_ps(tp.add(j * 4 + 8), r2);
+                _mm_storeu_ps(tp.add(j * 4 + 12), r3);
+                j += 4;
+            }
+        } else if S == 8 {
+            while j + 4 <= n0 {
+                let mut l0 = _mm_loadu_ps(xp.add(o[0] * n0 + j));
+                let mut l1 = _mm_loadu_ps(xp.add(o[1] * n0 + j));
+                let mut l2 = _mm_loadu_ps(xp.add(o[2] * n0 + j));
+                let mut l3 = _mm_loadu_ps(xp.add(o[3] * n0 + j));
+                _MM_TRANSPOSE4_PS(&mut l0, &mut l1, &mut l2, &mut l3);
+                _mm_storeu_ps(tp.add(j * 8), l0);
+                _mm_storeu_ps(tp.add((j + 1) * 8), l1);
+                _mm_storeu_ps(tp.add((j + 2) * 8), l2);
+                _mm_storeu_ps(tp.add((j + 3) * 8), l3);
+
+                let mut h0 = _mm_loadu_ps(xp.add(o[4] * n0 + j));
+                let mut h1 = _mm_loadu_ps(xp.add(o[5] * n0 + j));
+                let mut h2 = _mm_loadu_ps(xp.add(o[6] * n0 + j));
+                let mut h3 = _mm_loadu_ps(xp.add(o[7] * n0 + j));
+                _MM_TRANSPOSE4_PS(&mut h0, &mut h1, &mut h2, &mut h3);
+                _mm_storeu_ps(tp.add(j * 8 + 4), h0);
+                _mm_storeu_ps(tp.add((j + 1) * 8 + 4), h1);
+                _mm_storeu_ps(tp.add((j + 2) * 8 + 4), h2);
+                _mm_storeu_ps(tp.add((j + 3) * 8 + 4), h3);
+                j += 4;
             }
         }
+        while j < n0 {
+            for i in 0..S {
+                *tp.add(j * S + i) = *xp.add(o[i] * n0 + j);
+            }
+            j += 1;
+        }
+        copy_f32_sse2(x.as_mut_ptr(), tp, n);
     }
-    // SAFETY: `tmp_buf[..n]` is `n0` groups of `S` values. Every row of `x`
-    // has `n0` values, so pass `i` of the loop above wrote value `i` of
-    // every group, and the `S` passes wrote all of them.
-    x.copy_from_slice(unsafe { hadamard_written(&tmp_buf, n) });
+
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+    {
+        {
+            let (groups, _) = tmp_buf[..n].as_chunks_mut::<S>();
+            for i in 0..S {
+                let row = o[i];
+                let src = &x[row * n0..(row + 1) * n0];
+                for (g, &v) in groups.iter_mut().zip(src) {
+                    g[i].write(v);
+                }
+            }
+        }
+        // SAFETY: pass `i` wrote value `i` of every group.
+        x.copy_from_slice(unsafe { hadamard_written(&tmp_buf, n) });
+    }
 }
 
 /// Reorders `x` from `n0` groups of `stride` values (one value per short
@@ -1581,9 +1830,26 @@ fn quant_band_n1(
     1
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 #[inline(always)]
 pub fn quant_band(
+    ctx: &mut BandCtx,
+    x: &mut [f32],
+    n: usize,
+    b: i32,
+    b_blocks: i32,
+    lowband: Option<&mut [f32]>,
+    lm: i32,
+    lowband_out: Option<&mut [f32]>,
+    gain: f32,
+    fill: u32,
+) -> u32 {
+    quant_band_impl::<false>(ctx, x, n, b, b_blocks, lowband, lm, lowband_out, gain, fill)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn quant_band_impl<const AVX2_DEC: bool>(
     ctx: &mut BandCtx,
     x: &mut [f32],
     n: usize,
@@ -1669,6 +1935,14 @@ pub fn quant_band(
 
     let cm = if ctx.encode && !ctx.resynth {
         quant_partition::<true>(ctx, x, n, b, b_blocks, lowband_buf, lm, gain, fill)
+    } else if AVX2_DEC {
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        // SAFETY: `AVX2_DEC` is only instantiated inside `avx2,fma,popcnt`.
+        unsafe {
+            quant_partition_dec_avx2(ctx, x, n, b, b_blocks, lowband_buf, lm, gain, fill)
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+        quant_partition::<false>(ctx, x, n, b, b_blocks, lowband_buf, lm, gain, fill)
     } else {
         quant_partition::<false>(ctx, x, n, b, b_blocks, lowband_buf, lm, gain, fill)
     };
@@ -1889,6 +2163,23 @@ pub fn quant_band_stereo(
     lowband_out: Option<&mut [f32]>,
     fill: u32,
 ) -> u32 {
+    quant_band_stereo_impl::<false>(ctx, x, y, n, b, b_blocks, lowband, lm, lowband_out, fill)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn quant_band_stereo_impl<const AVX2_DEC: bool>(
+    ctx: &mut BandCtx,
+    x: &mut [f32],
+    y: &mut [f32],
+    n: usize,
+    b: i32,
+    b_blocks: i32,
+    lowband: Option<&mut [f32]>,
+    lm: i32,
+    lowband_out: Option<&mut [f32]>,
+    fill: u32,
+) -> u32 {
     if n == 1 {
         return quant_band_n1(ctx, x, Some(y), lowband_out);
     }
@@ -1963,7 +2254,7 @@ pub fn quant_band_stereo(
         }
         let sign_val = (1 - 2 * sign) as f32;
         let cm = if c {
-            let cm = quant_band(
+            let cm = quant_band_impl::<AVX2_DEC>(
                 ctx,
                 y,
                 n,
@@ -1979,7 +2270,7 @@ pub fn quant_band_stereo(
             x[1] = sign_val * y[0];
             cm
         } else {
-            let cm = quant_band(
+            let cm = quant_band_impl::<AVX2_DEC>(
                 ctx,
                 x,
                 n,
@@ -2029,7 +2320,7 @@ pub fn quant_band_stereo(
     let mut cm;
 
     if mbits >= sbits {
-        cm = quant_band(
+        cm = quant_band_impl::<AVX2_DEC>(
             ctx,
             x,
             n,
@@ -2045,7 +2336,7 @@ pub fn quant_band_stereo(
         if rebalance > (3 << 3) && sctx.itheta != 0 {
             sbits += rebalance - (3 << 3);
         }
-        cm |= quant_band(
+        cm |= quant_band_impl::<AVX2_DEC>(
             ctx,
             y,
             n,
@@ -2058,7 +2349,7 @@ pub fn quant_band_stereo(
             fill_mut >> b_blocks,
         );
     } else {
-        cm = quant_band(
+        cm = quant_band_impl::<AVX2_DEC>(
             ctx,
             y,
             n,
@@ -2074,7 +2365,7 @@ pub fn quant_band_stereo(
         if rebalance > (3 << 3) && sctx.itheta != 16384 {
             mbits += rebalance - (3 << 3);
         }
-        cm |= quant_band(
+        cm |= quant_band_impl::<AVX2_DEC>(
             ctx,
             x,
             n,
@@ -2337,7 +2628,7 @@ pub(crate) fn quant_all_bands_enc_with(
     disable_inv: bool,
     rotations: &mut RotationCache,
 ) {
-    quant_all_bands_impl(
+    quant_all_bands_impl::<false>(
         true,
         m,
         start,
@@ -2392,7 +2683,7 @@ pub fn quant_all_bands(
     disable_inv: bool,
     seed: &mut u32,
 ) {
-    quant_all_bands_impl(
+    quant_all_bands_impl::<false>(
         encode,
         m,
         start,
@@ -2421,7 +2712,7 @@ pub fn quant_all_bands(
 }
 
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-#[target_feature(enable = "avx2,fma")]
+#[target_feature(enable = "avx2,fma,popcnt")]
 #[allow(clippy::too_many_arguments)]
 fn quant_all_bands_dec_avx2(
     m: &CeltMode,
@@ -2446,7 +2737,7 @@ fn quant_all_bands_dec_avx2(
     seed: &mut u32,
     rotations: &mut RotationCache,
 ) {
-    quant_all_bands_impl(
+    quant_all_bands_impl::<true>(
         false,
         m,
         start,
@@ -2500,8 +2791,8 @@ pub(crate) fn quant_all_bands_dec_with(
     rotations: &mut RotationCache,
 ) {
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-    if crate::compat::x86_has_avx2_fma() {
-        // SAFETY: runtime probe verified AVX2 and FMA.
+    if crate::compat::x86_has_avx2_fma() && crate::compat::x86_has_popcnt() {
+        // SAFETY: runtime probe verified AVX2, FMA, and POPCNT.
         unsafe {
             quant_all_bands_dec_avx2(
                 m,
@@ -2529,7 +2820,7 @@ pub(crate) fn quant_all_bands_dec_with(
         }
         return;
     }
-    quant_all_bands_impl(
+    quant_all_bands_impl::<false>(
         false,
         m,
         start,
@@ -2560,7 +2851,7 @@ pub(crate) fn quant_all_bands_dec_with(
 /// libopus `quant_all_bands` (celt/bands.c 1589-1925).
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn quant_all_bands_impl(
+fn quant_all_bands_impl<const AVX2_DEC: bool>(
     encode: bool,
     m: &CeltMode,
     start: usize,
@@ -2753,7 +3044,7 @@ fn quant_all_bands_impl(
                 n,
                 !last,
             );
-            x_cm = quant_band(
+            x_cm = quant_band_impl::<AVX2_DEC>(
                 &mut ctx,
                 x_slice,
                 n,
@@ -2775,7 +3066,7 @@ fn quant_all_bands_impl(
                 n,
                 !last,
             );
-            y_cm = quant_band(
+            y_cm = quant_band_impl::<AVX2_DEC>(
                 &mut ctx,
                 y_slice,
                 n,
@@ -2817,7 +3108,7 @@ fn quant_all_bands_impl(
                     n,
                     !last,
                 );
-                x_cm = quant_band_stereo(
+                x_cm = quant_band_stereo_impl::<AVX2_DEC>(
                     &mut ctx,
                     x_slice,
                     y_slice,
@@ -2841,7 +3132,9 @@ fn quant_all_bands_impl(
                 n,
                 !last,
             );
-            x_cm = quant_band(&mut ctx, x_slice, n, b, b_blocks, lb, lm, lb_out, 1.0, x_cm);
+            x_cm = quant_band_impl::<AVX2_DEC>(
+                &mut ctx, x_slice, n, b, b_blocks, lb, lm, lb_out, 1.0, x_cm,
+            );
             y_cm = x_cm;
         }
 

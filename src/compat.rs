@@ -209,6 +209,17 @@ pub fn x86_has_avx2_fma() -> bool {
     cfg!(all(target_feature = "avx2", target_feature = "fma"))
 }
 
+/// Whether `popcnt` is usable alongside AVX2/FMA.
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+pub fn x86_has_popcnt() -> bool {
+    std::arch::is_x86_feature_detected!("popcnt")
+}
+#[cfg(not(all(feature = "std", target_arch = "x86_64")))]
+#[allow(dead_code)]
+pub fn x86_has_popcnt() -> bool {
+    cfg!(target_feature = "popcnt")
+}
+
 /// Whether AVX-512F, VL, DQ, BW and FMA are all usable.
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
 pub fn x86_has_avx512() -> bool {
